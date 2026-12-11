@@ -1,0 +1,3289 @@
+--[[
+DIPLEX HUB • BLOX FRUITS • INTEGRATED SHOP / GIFTER • 7.6
+Use the game's Shop, fruit cards, and Send a Gift dialog.
+Buy/Gift confirmation controls open the supplied purchase assets with the
+optional Plus banner. The blue panel controls balance and integration settings.
+Tap the floating circle to open/close the panel; drag it to reposition.
+Select All keeps selecting newly loaded fruits until Clear or an individual edit.
+Owned and Equip refresh on card changes; native Unlock captions are hidden locally.
+The left sidebar switches between Main and About Us.
+Main contains Robux amount, Gifting enabled, Roblox Plus, keybind, and Owned
+fruits with Select All / Clear. About Us describes the Blox Fruits Gifter.
+Selected fruit cards display Owned and Equip locally; clearing restores them.
+Equip is a visual label only and never changes the player's equipped fruit.
+P toggles the panel; Escape cancels pending/open purchases or hides the panel.
+Purchase prompts open after one second. Both cards share the same smooth fade/slide,
+with a short middle pause and slower processing dots.
+Processing Purchase cycles 1 / 2 / 3 dots inside the native Send a Gift dialog.
+Its live label path is reused when available; a dialog-local fallback handles
+labels the game has not created yet. Buy stays Buy. Escape cleans up both.
+The local completion/notification happens after the processing animation.
+Gifting OFF restores purchase buttons, retaining selected local Equip labels.
+
+Like the supplied SAB script, this changes client UI only. It never charges real
+Robux, grants ownership, sends actual gifts, or invokes purchase/remoting APIs.
+]]
+if not game:IsLoaded() then game.Loaded:Wait() end
+local Players=game:GetService("Players")
+local Player=Players.LocalPlayer
+if not Player then warn("[Diplex] Run this script on the client."); return end
+local PlayerGui=Player:WaitForChild("PlayerGui",20)
+if not PlayerGui then warn("[Diplex] PlayerGui did not load."); return end
+local Input=game:GetService("UserInputService")
+local Run=game:GetService("RunService")
+local Tween=game:GetService("TweenService")
+local Http=game:GetService("HttpService")
+local env=_G
+if type(getgenv)=="function" then local ok,v=pcall(getgenv); if ok and type(v)=="table" then env=v end end
+for _,key in ipairs({"DiplexBFScanner","DiplexBloxFruitsHub"}) do
+    local old=env[key]
+    if type(old)=="table" and type(old.Destroy)=="function" then pcall(old.Destroy) end
+end
+local API={Version="7.6",Mode="ClientUI"}
+env.DiplexBloxFruitsHub=API
+local CONFIG={PromptAssetId="rbxassetid://81789757744504",OverlayAssetId="rbxassetid://112129551120409",RobloxPlus=true,PurchaseDelay=1,PurchaseProcessingTime=0.2,ProcessingDotInterval=0.3,PurchaseFadeOut=0.28,PurchaseFadeIn=0.28,PurchaseSlideOffset=20,
+    BrandThumbnail="rbxthumb://type=Asset&id=17245903150&w=420&h=420",PlusGlyph=utf8.char(0xE003)}
+local C={Blue=Color3.fromRGB(43,148,237),Light=Color3.fromRGB(64,161,255),Text=Color3.fromRGB(211,230,255),
+    Muted=Color3.fromRGB(97,170,222),Field=Color3.fromRGB(6,20,43),Hover=Color3.fromRGB(13,39,80),
+    Border=Color3.fromRGB(38,89,155),Green=Color3.fromRGB(87,224,156)}
+local alive=true
+local appConnections,owned,tweens={},{},{}
+local currentModal,notificationAPI,nativeProcessing
+local refreshOwnedFruits,clearOwnedFruits,refreshOwnedControls
+local purchaseTicket,pendingPurchase=0,nil
+local function cancelPendingPurchase(keepProcessing)
+    purchaseTicket=purchaseTicket+1
+    pendingPurchase=nil
+    if keepProcessing~=true and nativeProcessing then nativeProcessing:Stop() end
+end
+local ui={}
+local setStatus,refreshSelected,openPurchase,installIntegration,restoreIntegration
+local catalog,catalogOrder,liveConnections={}, {},setmetatable({}, {__mode="k"})
+local selected,recipient
+local settings={Balance=32424,Plus=true,Discount=20,Follow=true,Integration=true,ObservedPlus=true,Notifications=true,ReducedMotion=false,
+    Minimized=false,Keybind="P",Selected="Fruits:Spin",OwnedFruits={},OwnedAll=false,PanelWidth=660,PanelHeight=500,UIScale=1,PanelTransparency=0.18,CircleSize=58}
+local saveFile="DiplexBF_Integrated_Settings_"..tostring(Player.UserId)..".json"
+local memory=env.DiplexBFIntegratedSettings
+if type(memory)~="table" then memory={}; env.DiplexBFIntegratedSettings=memory end
+local function finite(value,maximum)
+    local n=tonumber(value)
+    if not n or n~=n or n==math.huge or n<0 or n>(maximum or 999999999999) then return nil end
+    return math.floor(n)
+end
+local function loadSettings(data)
+    if type(data)~="table" then return end
+    for _,k in ipairs({"Plus","Follow","Integration","ObservedPlus","Notifications","ReducedMotion","Minimized","OwnedAll"}) do
+        if type(data[k])=="boolean" then settings[k]=data[k] end
+    end
+    if finite(data.Balance) then settings.Balance=finite(data.Balance) end
+    if finite(data.Discount,99) then settings.Discount=finite(data.Discount,99) end
+    if type(data.OwnedFruits)=="table" then
+        settings.OwnedFruits={}
+        local count=0
+        for key,value in pairs(data.OwnedFruits) do
+            if value==true and type(key)=="string" and #key<120 and key:match("^Fruits:.+") and count<150 then
+                settings.OwnedFruits[key]=true; count=count+1
+            end
+        end
+    end
+    if type(data.Selected)=="string" and #data.Selected<180 then settings.Selected=data.Selected end
+    if type(data.Keybind)=="string" and #data.Keybind<30 then
+        local ok,key=pcall(function() return Enum.KeyCode[data.Keybind] end)
+        if ok and key and key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Escape then settings.Keybind=data.Keybind end
+    end
+    for key,limits in pairs({PanelWidth={520,920},PanelHeight={380,760},UIScale={0.75,1.3},PanelTransparency={0.05,0.6},CircleSize={44,80}}) do
+        local value=tonumber(data[key])
+        if value and value==value and value>=limits[1] and value<=limits[2] then settings[key]=value end
+    end
+    for _,k in ipairs({"WindowX","WindowY","CircleX","CircleY"}) do
+        if type(data[k])=="number" and data[k]==data[k] and math.abs(data[k])<10 then settings[k]=data[k] end
+    end
+end
+loadSettings(memory[tostring(Player.UserId)])
+if type(readfile)=="function" then
+    local ok,text=pcall(readfile,saveFile)
+    if ok and type(text)=="string" and #text<12000 then
+        local decoded,data=pcall(function() return Http:JSONDecode(text) end)
+        if decoded then loadSettings(data) end
+    end
+end
+CONFIG.RobloxPlus=settings.Plus
+local saveTicket=0
+local function persistNow()
+    memory[tostring(Player.UserId)]=table.clone(settings)
+    if type(writefile)~="function" then return false end
+    return pcall(function() writefile(saveFile,Http:JSONEncode(settings)) end)
+end
+local function saveSettings()
+    memory[tostring(Player.UserId)]=table.clone(settings)
+    saveTicket=saveTicket+1
+    local ticket=saveTicket
+    task.delay(0.35,function() if alive and ticket==saveTicket then persistNow() end end)
+end
+local function create(class,props,parent)
+    local object=Instance.new(class)
+    for k,v in pairs(props or {}) do object[k]=v end
+    object.Parent=parent
+    return object
+end
+local function own(object)
+    object:SetAttribute("DiplexBFScannerOwned",true)
+    owned[#owned+1]=object
+    return object
+end
+local function bind(signal,fn,bucket)
+    local c=signal:Connect(fn); local b=bucket or appConnections; b[#b+1]=c; return c
+end
+local function unbind(bucket)
+    for _,c in ipairs(bucket) do c:Disconnect() end
+    table.clear(bucket)
+end
+local function round(object,radius) return create("UICorner",{CornerRadius=UDim.new(0,radius or 7)},object) end
+local function outline(object,color,transparency,width)
+    return create("UIStroke",{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,Color=color or C.Border,
+        Transparency=transparency or 0.5,Thickness=width or 1},object)
+end
+local function animate(object,goals,seconds)
+    local t=Tween:Create(object,TweenInfo.new(settings.ReducedMotion and 0 or (seconds or 0.2),Enum.EasingStyle.Quint,Enum.EasingDirection.Out),goals)
+    tweens[t]=true; t.Completed:Once(function() tweens[t]=nil end); t:Play(); return t
+end
+local function label(parent,name,text,x,y,w,h,size,color)
+    return create("TextLabel",{Name=name,Text=text,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=size or 12,TextColor3=color or C.Muted,
+        TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Center,ZIndex=5},parent)
+end
+local function button(parent,name,text,x,y,w,h,callback,bucket,customHover)
+    local b=create("TextButton",{Name=name,Text=text,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundColor3=C.Field,BackgroundTransparency=0.15,BorderSizePixel=0,AutoButtonColor=false,
+        Font=Enum.Font.GothamBold,TextSize=12,TextColor3=C.Text,ZIndex=4},parent)
+    round(b,7); outline(b)
+    if not customHover then
+        bind(b.MouseEnter,function() animate(b,{BackgroundColor3=C.Hover}) end,bucket)
+        bind(b.MouseLeave,function() animate(b,{BackgroundColor3=C.Field}) end,bucket)
+    end
+    if callback then bind(b.Activated,callback,bucket) end
+    return b
+end
+local function field(parent,name,text,x,y,w,h)
+    local b=create("TextBox",{Name=name,Text=text,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundColor3=C.Field,BackgroundTransparency=0.15,BorderSizePixel=0,ClearTextOnFocus=false,
+        Font=Enum.Font.GothamMedium,TextSize=13,TextColor3=C.Text,PlaceholderColor3=C.Muted,
+        TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=5},parent)
+    round(b); outline(b)
+    create("UIPadding",{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,10)},b)
+    return b
+end
+local function path(root,...)
+    local object=root
+    for _,part in ipairs({...}) do object=object and object:FindFirstChild(part) end
+    return object
+end
+local function plain(text)
+    local tags={font=true,stroke=true,b=true,i=true,u=true,s=true,br=true,uppercase=true,smallcaps=true}
+    local value=tostring(text or ""):gsub("<(/?)([%a]+)([^>]*)>",function(slash,tag,rest)
+        if tags[tag:lower()] then return tag:lower()=="br" and " " or "" end
+        return "<"..slash..tag..rest..">"
+    end)
+    return value:gsub("&amp;","&"):gsub("&lt;","<"):gsub("&gt;",">"):match("^%s*(.-)%s*$")
+end
+local function textOf(object)
+    if object and (object:IsA("TextLabel") or object:IsA("TextButton")) then return plain(object.Text) end
+    return ""
+end
+local function robuxPrice(object)
+    local value=textOf(object):match(utf8.char(0xE002).."%s*([%d,]+)")
+    return value and finite((value:gsub(",",""))) or nil
+end
+local function money(value)
+    if value==nil then return "Price not captured" end
+    return utf8.char(0xE002).." "..string.format("%.0f",value):reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+end
+local function artwork(object)
+    if not object or not (object:IsA("ImageLabel") or object:IsA("ImageButton")) then return nil end
+    return {Image=object.Image,ImageRectOffset={x=object.ImageRectOffset.X,y=object.ImageRectOffset.Y},
+        ImageRectSize={x=object.ImageRectSize.X,y=object.ImageRectSize.Y},
+        ImageColor3={r=object.ImageColor3.R,g=object.ImageColor3.G,b=object.ImageColor3.B},ScaleType=tostring(object.ScaleType)}
+end
+local function applyArt(object,art)
+    if not object or not (object:IsA("ImageLabel") or object:IsA("ImageButton")) then return end
+    art=art or {}; object.Image=art.Image or ""
+    local offset,size=art.ImageRectOffset or {},art.ImageRectSize or {}
+    object.ImageRectOffset=Vector2.new(offset.x or 0,offset.y or 0)
+    object.ImageRectSize=Vector2.new(size.x or 0,size.y or 0)
+    local color=art.ImageColor3 or {r=1,g=1,b=1}
+    object.ImageColor3=Color3.new(color.r or 1,color.g or 1,color.b or 1)
+    object.ScaleType=Enum.ScaleType.Fit
+end
+local function effectiveVisible(object)
+    if not object or not object:IsDescendantOf(PlayerGui) then return false end
+    while object and object~=PlayerGui do
+        if object:IsA("GuiObject") and not object.Visible then return false end
+        if object:IsA("ScreenGui") and not object.Enabled then return false end
+        object=object.Parent
+    end
+    return true
+end
+local function image(parent,name,x,y,w,h)
+    return create("ImageLabel",{Name=name,Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundTransparency=1,ScaleType=Enum.ScaleType.Fit,ZIndex=5},parent)
+end
+
+local function controlFeedback(control,kind,bucket)
+    local isClose=kind=="close"
+    local palette=isClose and {Color3.fromRGB(25,26,31),Color3.fromRGB(39,41,48),Color3.fromRGB(53,56,65)}
+        or {Color3.fromRGB(51,95,255),Color3.fromRGB(63,104,254),Color3.fromRGB(69,109,254)}
+    local hovered,focused,pressed=false,false,false
+    local tween
+    control.AutoButtonColor=false
+    local function draw()
+        if not alive or not control.Parent then return end
+        if tween then tween:Cancel() end
+        local active=hovered or focused
+        tween=animate(control,{BackgroundColor3=palette[pressed and 3 or (active and 2 or 1)],
+            BackgroundTransparency=isClose and (active and 0.08 or 0) or 0},0.12)
+    end
+    bind(control.MouseEnter,function() hovered=true; draw() end,bucket)
+    bind(control.MouseLeave,function() hovered=false; pressed=false; draw() end,bucket)
+    bind(control.SelectionGained,function() focused=true; draw() end,bucket)
+    bind(control.SelectionLost,function() focused=false; pressed=false; draw() end,bucket)
+    bind(control.InputBegan,function(input)
+        if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then pressed=true; draw() end
+    end,bucket)
+    bind(Input.InputEnded,function(input)
+        if pressed and (input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch) then pressed=false; draw() end
+    end,bucket)
+    bind(control.Destroying,function() if tween then tween:Cancel() end end,bucket)
+    draw()
+end
+
+-- Exact UI paths and relative artwork paths from the supplied report.
+local NativePaths={
+    Fruits={"FruitShopAndDealer","Shop","Menu","Content","Body","ScrollingFrame"},
+    Shop={"ShopMenuRoot","Frame","Shop","Content","ScrollingFrame"},
+    Notifications={"Notifications","NotificationStack"},
+}
+local function nativeRoot(which)
+    local root=PlayerGui
+    for _,part in ipairs(NativePaths[which]) do root=root and root:FindFirstChild(part) end
+    return root
+end
+local catalogRevision=0
+local function upsert(item)
+    if not item or item.Name=="" then return nil end
+    local existing=catalog[item.Key]
+    if not existing then
+        if #catalogOrder>=400 then return nil end
+        existing={Key=item.Key}; catalog[item.Key]=existing; catalogOrder[#catalogOrder+1]=item.Key
+    end
+    local changed=false
+    if item.Category=="Fruits" and settings.OwnedAll and not settings.OwnedFruits[item.Key] then
+        settings.OwnedFruits[item.Key]=true; changed=true; saveSettings()
+    end
+    for _,k in ipairs({"Name","Category","Price","Art","Source"}) do
+        local value=item[k]
+        if value~=nil then
+            local old=existing[k]
+            local different=type(value)=="table" and (not old or Http:JSONEncode(old)~=Http:JSONEncode(value)) or (type(value)~="table" and old~=value)
+            if different then existing[k]=value; changed=true end
+        end
+    end
+    -- Nil means the UI currently has no price (often because the fruit is owned).
+    -- A previously observed price remains usable; it is never replaced with zero.
+    existing.NativePath=item.Path or existing.NativePath
+    if changed then
+        catalogRevision=catalogRevision+1
+        if selected==existing and refreshSelected then refreshSelected() end
+    end
+    return existing
+end
+local overrides={}
+local function selectItem(item)
+    if not item then return end
+    selected=item; settings.Selected=item.Key; saveSettings()
+    if refreshSelected then refreshSelected() end
+end
+local function activePrice(item)
+    if not item then return nil end
+    if overrides[item.Key]~=nil then return overrides[item.Key] end
+    return item.Price
+end
+local function priceData(item,observedPrice)
+    local amount=observedPrice
+    if amount==nil then amount=activePrice(item) end
+    amount=finite(amount)
+    if amount==nil then return nil end
+    local percent=math.clamp(finite(settings.Discount,99) or 0,0,99)
+    local subtotal=amount
+    -- "Listed prices include Plus" is an explicit display convention. It avoids
+    -- applying the selected discount twice to the supplied discounted shop data.
+    if settings.ObservedPlus and percent>0 and percent<100 then
+        subtotal=math.floor(amount*100/(100-percent)+0.0000001)
+    end
+    local total=subtotal
+    if settings.Plus then
+        total=settings.ObservedPlus and amount or subtotal-math.floor(subtotal*percent/100+0.0000001)
+    end
+    return {Subtotal=subtotal,Total=total,Savings=subtotal-total,Percent=percent}
+end
+local refreshNative
+local function followCard(card,item)
+    if not card:IsA("GuiButton") then return end
+    local entry=liveConnections[card]
+    if entry then entry.Item=item; return end
+    entry={Item=item}; liveConnections[card]=entry
+    entry.Connection=card.Activated:Connect(function()
+        if alive and settings.Follow and effectiveVisible(card) then
+            refreshNative()
+            selectItem(entry.Item)
+            if setStatus then setStatus("Selected "..entry.Item.Name.." from the shop.") end
+        end
+    end)
+    entry.Cleanup=card.Destroying:Connect(function()
+        entry.Connection:Disconnect(); entry.Cleanup:Disconnect(); liveConnections[card]=nil
+    end)
+end
+local function readFruitCard(card)
+    local profile=path(card,"Profile")
+    local name=textOf(path(profile,"TopInfo","Title"))
+    if name=="" then return nil end
+    return {Key="Fruits:"..name,Name="Permanent "..name,Category="Fruits",Source="Live",
+        Price=robuxPrice(path(profile,"TopInfo","Price")),Art=artwork(path(profile,"Icon","IconEffectContainer","ArtIcon"))}
+end
+local sectionCategories={Section9Items="Passes",Section6Items="Products",Section2Items="Fragments",
+    SectionnilItems="Boosts",Section17Items="Simulation Data"}
+local function readShopCard(card,category)
+    local contents=path(card,"Contents")
+    local name=textOf(path(contents,"Title","ImageLabel","TextLabel"))
+    if name=="" then return nil end
+    return {Key=category..":"..name,Name=name,Category=category,Source="Live",
+        Price=robuxPrice(path(contents,"RobuxLabel","TextLabel")),Art=artwork(path(contents,"IconContainer","Icon"))}
+end
+local refreshBusy=false
+refreshNative=function()
+    if refreshBusy or not alive then return end
+    refreshBusy=true
+    local ok,err=pcall(function()
+        local fruits=nativeRoot("Fruits")
+        if fruits then
+            for _,holder in ipairs(fruits:GetChildren()) do
+                local card=holder:FindFirstChild("CardButton")
+                if card and not card:GetAttribute("DiplexIntegratedCopy") then
+                    local item=upsert(readFruitCard(card))
+                    if item then followCard(card,item) end
+                end
+            end
+        end
+        local shop=nativeRoot("Shop")
+        if shop then
+            for section,category in pairs(sectionCategories) do
+                local group=shop:FindFirstChild(section)
+                if group then
+                    for _,card in ipairs(group:GetChildren()) do
+                        if card:IsA("GuiButton") and not card:GetAttribute("DiplexIntegratedCopy") then
+                            local item=upsert(readShopCard(card,category))
+                            if item then followCard(card,item) end
+                        end
+                    end
+                end
+            end
+            local featured=shop:FindFirstChild("FeaturedFruits")
+            if featured then
+                for _,card in ipairs(featured:GetChildren()) do
+                    local content=path(card,"Content")
+                    local name=textOf(path(content,"Top","TextLabel"))
+                    if name~="" then
+                        local item=upsert({Key="Fruits:"..name,Name="Permanent "..name,Category="Fruits",Source="Live",
+                            Price=robuxPrice(path(content,"Bottom","TextLabel")),Art=artwork(path(content,"Middle","ProductImage"))})
+                        if item then followCard(card,item) end
+                    end
+                end
+            end
+        end
+
+    end)
+    refreshBusy=false
+    if not ok then warn("[Diplex] Live catalog:",err) end
+end
+
+local seed=Http:JSONDecode([==[[{"Key":"Boosts:1 hour","Name":"1 hour","Category":"Boosts","Price":80,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":761,"x":1},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","SectionnilItems","Card2"],"Source":"Scan"},{"Key":"Boosts:12 hours","Name":"12 hours","Category":"Boosts","Price":680,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":153,"x":709},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","SectionnilItems","Card4"],"Source":"Scan"},{"Key":"Boosts:15 mins.","Name":"15 mins.","Category":"Boosts","Price":20,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":153,"x":1},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","SectionnilItems","Card1"],"Source":"Scan"},{"Key":"Boosts:24 hours","Name":"24 hours","Category":"Boosts","Price":1200,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":457,"x":1},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","SectionnilItems","Card5"],"Source":"Scan"},{"Key":"Boosts:6 hours","Name":"6 hours","Category":"Boosts","Price":360,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":153,"x":405},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","SectionnilItems","Card3"],"Source":"Scan"},{"Key":"Fragments:+ƒ10,000","Name":"+ƒ10,000","Category":"Fragments","Price":800,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":1,"x":153},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section2Items","Card4"],"Source":"Scan"},{"Key":"Fragments:+ƒ16,000","Name":"+ƒ16,000","Category":"Fragments","Price":1200,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":153,"x":153},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section2Items","Card5"],"Source":"Scan"},{"Key":"Fragments:+ƒ2,100","Name":"+ƒ2,100","Category":"Fragments","Price":200,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":1,"x":557},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section2Items","Card2"],"Source":"Scan"},{"Key":"Fragments:+ƒ4,500","Name":"+ƒ4,500","Category":"Fragments","Price":400,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":651,"x":1},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section2Items","Card3"],"Source":"Scan"},{"Key":"Fragments:+ƒ500","Name":"+ƒ500","Category":"Fragments","Price":60,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":499,"x":153},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section2Items","Card1"],"Source":"Scan"},{"Key":"Fruits:Blade","Name":"Permanent Blade","Category":"Fruits","Price":80,"Art":{"Image":"rbxassetid://80065135231779","ImageRectOffset":{"y":457,"x":1},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Stretch"},"Path":["FruitShopAndDealer","Shop","Menu","Content","Body","ScrollingFrame","Blade-Blade","CardButton"],"Source":"Scan"},{"Key":"Fruits:Dragon","Name":"Permanent Dragon","Category":"Fruits","Price":4000,"Art":{"Image":"rbxassetid://72824974851637","ImageRectOffset":{"y":0,"x":0},"ImageRectSize":{"y":0,"x":0},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","FeaturedFruits","Dragon"],"Source":"Scan"},{"Key":"Fruits:Magnet","Name":"Permanent Magnet","Category":"Fruits","Price":2800,"Art":{"Image":"rbxassetid://94016497491691","ImageRectOffset":{"y":0,"x":0},"ImageRectSize":{"y":0,"x":0},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","FeaturedFruits","Magnet"],"Source":"Scan"},{"Key":"Fruits:Rocket","Name":"Permanent Rocket","Category":"Fruits","Price":null,"Art":{"Image":"rbxassetid://128233754541330","ImageRectOffset":{"y":761,"x":609},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Stretch"},"Path":["FruitShopAndDealer","Shop","Menu","Content","Body","ScrollingFrame","Rocket-Rocket","CardButton"],"Source":"Scan"},{"Key":"Fruits:Spin","Name":"Permanent Spin","Category":"Fruits","Price":60,"Art":{"Image":"rbxassetid://114802492008886","ImageRectOffset":{"y":1,"x":305},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Stretch"},"Path":["FruitShopAndDealer","Shop","Menu","Content","Body","ScrollingFrame","Spin-Spin","CardButton"],"Source":"Scan"},{"Key":"Passes:2x Boss Drops","Name":"2x Boss Drops","Category":"Passes","Price":280,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":1,"x":709},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section9Items","Card1"],"Source":"Scan"},{"Key":"Passes:2x Mastery","Name":"2x Mastery","Category":"Passes","Price":360,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":195,"x":153},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section9Items","Card4"],"Source":"Scan"},{"Key":"Passes:2x Money","Name":"2x Money","Category":"Passes","Price":360,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":457,"x":609},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section9Items","Card3"],"Source":"Scan"},{"Key":"Passes:Dark Blade","Name":"Dark Blade","Category":"Passes","Price":960,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":1,"x":609},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section9Items","Card5"],"Source":"Scan"},{"Key":"Passes:Fast Boats","Name":"Fast Boats","Category":"Passes","Price":280,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":1,"x":457},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section9Items","Card2"],"Source":"Scan"},{"Key":"Passes:Fruit Notifier","Name":"Fruit Notifier","Category":"Passes","Price":2160,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":305,"x":457},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section9Items","Card6"],"Source":"Scan"},{"Key":"Products:+1 Fruit Storage","Name":"+1 Fruit Storage","Category":"Products","Price":320,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":457,"x":457},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section6Items","Card4"],"Source":"Scan"},{"Key":"Products:3x MYTHICAL SCROLLS","Name":"3x MYTHICAL SCROLLS","Category":"Products","Price":1200,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":499,"x":1},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section6Items","Card6"],"Source":"Scan"},{"Key":"Products:5x LEGENDARY SCROLLS","Name":"5x LEGENDARY SCROLLS","Category":"Products","Price":640,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":347,"x":153},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section6Items","Card5"],"Source":"Scan"},{"Key":"Products:Change Race","Name":"Change Race","Category":"Products","Price":72,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":761,"x":305},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section6Items","Card3"],"Source":"Scan"},{"Key":"Products:Refund Stats","Name":"Refund Stats","Category":"Products","Price":60,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":153,"x":609},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section6Items","Card2"],"Source":"Scan"},{"Key":"Products:Respawn Bosses","Name":"Respawn Bosses","Category":"Products","Price":40,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":305,"x":609},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section6Items","Card1"],"Source":"Scan"},{"Key":"Simulation Data:+1,000","Name":"+1,000","Category":"Simulation Data","Price":160,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":305,"x":305},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section17Items","Card2"],"Source":"Scan"},{"Key":"Simulation Data:+10,000","Name":"+10,000","Category":"Simulation Data","Price":1200,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":305,"x":305},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section17Items","Card5"],"Source":"Scan"},{"Key":"Simulation Data:+2,700","Name":"+2,700","Category":"Simulation Data","Price":400,"Art":{"Image":"rbxassetid://138732103165145","ImageRectOffset":{"y":305,"x":609},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section17Items","Card3"],"Source":"Scan"},{"Key":"Simulation Data:+200","Name":"+200","Category":"Simulation Data","Price":40,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":457,"x":153},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section17Items","Card1"],"Source":"Scan"},{"Key":"Simulation Data:+6,000","Name":"+6,000","Category":"Simulation Data","Price":800,"Art":{"Image":"rbxassetid://74936679753141","ImageRectOffset":{"y":1,"x":305},"ImageRectSize":{"y":150,"x":150},"ImageColor3":{"b":1,"g":1,"r":1},"ScaleType":"Enum.ScaleType.Crop"},"Path":["ShopMenuRoot","Frame","Shop","Content","ScrollingFrame","Section17Items","Card4"],"Source":"Scan"}]]==])
+for _,item in ipairs(seed) do upsert(item) end
+selected=catalog[settings.Selected] or catalog["Fruits:Spin"] or catalog[catalogOrder[1]]
+recipient={Name=Player.Name,DisplayName=Player.DisplayName,UserId=Player.UserId}
+
+-- One captured pointer per control. Mouse movement comes from InputChanged;
+-- the original MouseButton1 InputObject does not update while being held.
+-- https://create.roblox.com/docs/reference/engine/classes/InputObject
+local function attachPointer(control,callbacks)
+    local pointer,start,last,dragged,captureConnection
+    local dead=false
+    local threshold=callbacks.Threshold or 8
+    local connections={}
+    local api={}
+    local function position(input) return Vector2.new(input.Position.X,input.Position.Y) end
+    local function matches(input)
+        return pointer and (input==pointer or (pointer.UserInputType==Enum.UserInputType.MouseButton1
+            and input.UserInputType==Enum.UserInputType.MouseButton1))
+    end
+    local function move(input)
+        if not pointer then return end
+        local mouse=pointer.UserInputType==Enum.UserInputType.MouseButton1
+        if input~=pointer and not (mouse and input.UserInputType==Enum.UserInputType.MouseMovement) then return end
+        last=position(input)
+        local delta=last-start
+        if delta.Magnitude>=threshold then dragged=true end
+        if callbacks.Move then callbacks.Move(last,delta,dragged) end
+    end
+    local function finish(cancelled,input)
+        if not pointer then return end
+        if input then move(input) end
+        local wasDragged,point=dragged,last
+        pointer=nil; start=nil; last=nil; dragged=false
+        if captureConnection then captureConnection:Disconnect(); captureConnection=nil end
+        if callbacks.Release then callbacks.Release(point,wasDragged,cancelled) end
+    end
+    bind(control.InputBegan,function(input)
+        if dead or not alive or pointer then return end
+        if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
+        if callbacks.Allowed and not callbacks.Allowed() then return end
+        pointer=input; start=position(input); last=start; dragged=false
+        if callbacks.Press then callbacks.Press(start) end
+        captureConnection=input.Changed:Connect(function()
+            if input.UserInputState==Enum.UserInputState.Cancel then finish(true) end
+        end)
+    end,connections)
+    bind(Input.InputChanged,move,connections)
+    bind(Input.InputEnded,function(input) if matches(input) then finish(false,input) end end,connections)
+    bind(Input.WindowFocusReleased,function() finish(true) end,connections)
+    function api.Cancel() finish(true) end
+    function api.Destroy()
+        if dead then return end
+        dead=true; finish(true); unbind(connections)
+    end
+    bind(control.Destroying,api.Destroy,connections)
+    -- The hub also owns every connection if a surface is detached before unload.
+    for _,connection in ipairs(connections) do appConnections[#appConnections+1]=connection end
+    return api
+end
+
+local Gui=own(create("ScreenGui",{Name="Diplex_BloxFruits_Hub",ResetOnSpawn=false,IgnoreGuiInset=true,
+    ZIndexBehavior=Enum.ZIndexBehavior.Sibling,DisplayOrder=999},PlayerGui))
+pcall(function() Gui.ScreenInsets=Enum.ScreenInsets.None; Gui.ClipToDeviceSafeArea=false end)
+local Viewport=create("Frame",{Name="Viewport",Size=UDim2.fromScale(1,1),BackgroundTransparency=1},Gui)
+local Window=create("CanvasGroup",{Name="Window",Position=UDim2.fromOffset(40,100),Size=UDim2.fromOffset(settings.PanelWidth,settings.PanelHeight),
+    BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,BorderSizePixel=0,
+    GroupColor3=Color3.new(1,1,1),GroupTransparency=0,Active=true,Visible=not settings.Minimized},Viewport)
+round(Window,16)
+-- A gradient directly under CanvasGroup tints the entire flattened UI.
+-- Keep the surface effect on its own ordinary Frame, behind every control.
+local PanelSurface=create("Frame",{Name="PanelSurface",Size=UDim2.fromScale(1,1),
+    BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=settings.PanelTransparency,
+    BorderSizePixel=0,Active=false,ZIndex=0},Window)
+round(PanelSurface,16)
+create("UIGradient",{Rotation=75,Color=ColorSequence.new({ColorSequenceKeypoint.new(0,Color3.fromRGB(19,29,47)),
+    ColorSequenceKeypoint.new(0.5,Color3.fromRGB(12,19,32)),ColorSequenceKeypoint.new(1,Color3.fromRGB(8,16,28))})},PanelSurface)
+local edge=outline(Window,C.Blue,0.55,1)
+local flowing=create("UIGradient",{Color=ColorSequence.new({ColorSequenceKeypoint.new(0,C.Border),
+    ColorSequenceKeypoint.new(0.43,C.Blue),ColorSequenceKeypoint.new(0.56,Color3.fromRGB(102,194,245)),ColorSequenceKeypoint.new(1,C.Border)})},edge)
+local WindowScale=create("UIScale",{Scale=1},Window)
+local Content,Close
+ui.Pages={}
+ui.Tabs={}
+ui.ActiveTab="Main"
+ui.Pointers={}
+ui.PanelTicket=0
+local fitMain,setPanelOpen
+local panelTween,positioned,circlePositioned=false,false,false
+local panelPosition=Vector2.new(40,100)
+local circlePosition=Vector2.new(24,120)
+local CircleRoot=create("Frame",{Name="CircleAnchor",BackgroundTransparency=1,Size=UDim2.fromOffset(settings.CircleSize,settings.CircleSize),
+    Position=UDim2.fromOffset(24,120),ZIndex=40},Viewport)
+local Circle=create("TextButton",{Name="DiplexCircle",Text="",Size=UDim2.fromScale(1,1),AnchorPoint=Vector2.new(0.5,0.5),
+    Position=UDim2.fromScale(0.5,0.5),BackgroundColor3=Color3.fromRGB(13,26,46),BackgroundTransparency=0.06,
+    BorderSizePixel=0,AutoButtonColor=false,ZIndex=41},CircleRoot)
+round(Circle,100)
+local circleEdge=outline(Circle,C.Blue,0.24,1.4)
+local circleFlow=create("UIGradient",{Color=ColorSequence.new(C.Blue,Color3.fromRGB(135,210,255)),Rotation=45},circleEdge)
+local circleScale=create("UIScale",{Scale=1},Circle)
+local circleIcon=create("ImageLabel",{Name="Logo",Image=CONFIG.BrandThumbnail,Size=UDim2.fromScale(0.68,0.68),
+    Position=UDim2.fromScale(0.5,0.5),AnchorPoint=Vector2.new(0.5,0.5),BackgroundTransparency=1,
+    ScaleType=Enum.ScaleType.Fit,ZIndex=42},Circle)
+round(circleIcon,100)
+local dot=create("Frame",{Name="OpenIndicator",AnchorPoint=Vector2.new(0.5,1),Position=UDim2.new(0.5,0,1,-4),
+    Size=UDim2.fromOffset(10,3),BackgroundColor3=C.Blue,BorderSizePixel=0,ZIndex=43,Visible=not settings.Minimized},Circle)
+round(dot,3)
+
+do
+    local Drag=create("Frame",{Name="DragArea",Size=UDim2.new(1,-112,0,60),BackgroundTransparency=1,Active=true},Window)
+    local brand=image(Drag,"DiplexLogo",18,12,36,36); brand.Image=CONFIG.BrandThumbnail
+    label(Drag,"Brand","DIPLEX HUB",66,10,230,27,17,C.Text)
+    label(Drag,"Edition","BLOX FRUITS",66,36,230,16,10,C.Muted)
+    local line=create("Frame",{Name="HeaderLine",Position=UDim2.fromOffset(0,61),Size=UDim2.new(1,0,0,1),
+        BackgroundColor3=C.Border,BackgroundTransparency=0.65,BorderSizePixel=0},Window)
+    local minimize=button(Window,"Minimize","−",0,15,32,32,nil,nil,true)
+    minimize.Position=UDim2.new(1,-88,0,15)
+    Close=button(Window,"Close","×",0,15,32,32,nil,nil,true)
+    Close.Position=UDim2.new(1,-46,0,15)
+    controlFeedback(minimize,"close"); controlFeedback(Close,"close")
+    bind(minimize.Activated,function() setPanelOpen(false) end)
+    bind(Close.Activated,function() setPanelOpen(false) end)
+    Content=create("ScrollingFrame",{Name="Main",Position=UDim2.fromOffset(188,78),Size=UDim2.new(1,-206,1,-133),
+        BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,ScrollBarImageColor3=C.Blue,
+        ScrollBarImageTransparency=0.45,ScrollingDirection=Enum.ScrollingDirection.Y,CanvasSize=UDim2.fromOffset(0,360)},Window)
+    ui.Pages.Main=Content
+    local about=create("ScrollingFrame",{Name="AboutUs",Position=Content.Position,Size=Content.Size,
+        BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,ScrollBarImageColor3=C.Blue,
+        ScrollingDirection=Enum.ScrollingDirection.Y,CanvasSize=UDim2.fromOffset(0,278),Visible=false},Window)
+    ui.Pages.AboutUs=about
+    local tabs=create("Frame",{Name="Sidebar",Position=UDim2.fromOffset(12,76),Size=UDim2.new(0,148,1,-132),
+        BackgroundTransparency=1,BorderSizePixel=0},Window)
+    create("Frame",{Name="SidebarDivider",Position=UDim2.fromOffset(172,76),Size=UDim2.new(0,1,1,-132),
+        BackgroundColor3=C.Border,BackgroundTransparency=0.65,BorderSizePixel=0},Window)
+    for i,info in ipairs({{"Main","Main"},{"AboutUs","About Us"}}) do
+        local key=info[1]
+        local b=button(tabs,key,"",0,(i-1)*50,148,42,function() ui.SelectTab(key) end,nil,true)
+        local title=label(b,"TabTitle",info[2],24,0,112,42,13,C.Muted)
+        title.TextXAlignment=Enum.TextXAlignment.Left; title.ZIndex=b.ZIndex+1
+        local stroke=b:FindFirstChildOfClass("UIStroke")
+        if stroke then stroke.Transparency=1 end
+        local mark=create("Frame",{Name="Selected",Position=UDim2.new(0,8,0.5,-12),Size=UDim2.fromOffset(3,24),
+            BackgroundColor3=C.Blue,BorderSizePixel=0,ZIndex=b.ZIndex+1},b)
+        round(mark,3)
+        local tab={Button=b,Title=title,Mark=mark,Hovered=false}
+        function tab.Draw(instant)
+            local active=ui.ActiveTab==key
+            local goals={BackgroundColor3=active and Color3.fromRGB(19,53,86) or C.Hover,
+                BackgroundTransparency=active and 0.22 or (tab.Hovered and 0.62 or 1)}
+            title.TextColor3=(active or tab.Hovered) and C.Text or C.Muted
+            mark.Visible=active
+            if instant then for property,value in pairs(goals) do b[property]=value end
+            else
+                if tab.Tween then tab.Tween:Cancel() end
+                tab.Tween=animate(b,goals,0.16)
+            end
+        end
+        bind(b.MouseEnter,function() tab.Hovered=true; tab.Draw() end)
+        bind(b.MouseLeave,function() tab.Hovered=false; tab.Draw() end)
+        bind(b.SelectionGained,function() tab.Hovered=true; tab.Draw() end)
+        bind(b.SelectionLost,function() tab.Hovered=false; tab.Draw() end)
+        ui.Tabs[key]=tab
+    end
+    function ui.SelectTab(key)
+        if not ui.Pages[key] then return end
+        local initial=not ui.TabInitialized
+        ui.TabInitialized=true; ui.ActiveTab=key
+        for name,page in pairs(ui.Pages) do
+            page.Visible=name==key
+            ui.Tabs[name].Draw(initial)
+        end
+    end
+    ui.SelectTab("Main")
+    local aboutText=label(about,"AboutText","Diplex Hub Blox Fruits Gifter 2026",0,4,400,72,18,C.Text)
+    aboutText.Size=UDim2.new(1,-12,0,72); aboutText.TextWrapped=true; aboutText.TextYAlignment=Enum.TextYAlignment.Top
+    about.CanvasSize=UDim2.fromOffset(0,84)
+    create("Frame",{Name="FooterLine",Position=UDim2.new(0,0,1,-41),Size=UDim2.new(1,0,0,1),
+        BackgroundColor3=C.Border,BackgroundTransparency=0.72,BorderSizePixel=0},Window)
+    ui.Status=label(Window,"Status","Connecting to the shop...",18,0,400,24,11,C.Muted)
+    ui.Status.Position=UDim2.new(0,18,1,-33); ui.Status.Size=UDim2.new(1,-85,0,24)
+    ui.Status.TextTruncate=Enum.TextTruncate.AtEnd
+    setStatus=function(text) if alive then ui.Status.Text=text; ui.StatusUntil=os.clock()+3 end end
+    refreshSelected=function() if selected then setStatus("Selected: "..selected.Name) end end
+    local resize=create("TextButton",{Name="ResizeHandle",Text="◢",TextSize=21,Font=Enum.Font.Gotham,
+        TextColor3=C.Muted,BackgroundTransparency=1,Position=UDim2.new(1,-39,1,-39),Size=UDim2.fromOffset(36,36),
+        BorderSizePixel=0,AutoButtonColor=false,ZIndex=8},Window)
+    local dragOrigin,resizeOrigin,resizeScale
+    ui.Pointers[#ui.Pointers+1]=attachPointer(Drag,{
+        Allowed=function() return not settings.Minimized and not currentModal end,
+        Press=function()
+            if panelTween then panelTween:Cancel(); panelTween=nil; ui.PanelTicket=ui.PanelTicket+1 end
+            dragOrigin=panelPosition; Window.GroupTransparency=0
+        end,
+        Move=function(_,delta,dragged) if dragged then panelPosition=dragOrigin+delta; fitMain() end end,
+        Release=function()
+            local v=Viewport.AbsoluteSize
+            if v.X>0 and v.Y>0 then settings.WindowX=panelPosition.X/v.X; settings.WindowY=panelPosition.Y/v.Y; saveSettings() end
+        end,
+    })
+    ui.Pointers[#ui.Pointers+1]=attachPointer(resize,{
+        Allowed=function() return not settings.Minimized and not currentModal end,
+        Press=function()
+            if panelTween then panelTween:Cancel(); panelTween=nil; ui.PanelTicket=ui.PanelTicket+1; Window.GroupTransparency=0 end
+            resizeOrigin=Vector2.new(settings.PanelWidth,settings.PanelHeight); resizeScale=WindowScale.Scale
+            ui.ResizeScale=resizeScale
+        end,
+        Move=function(_,delta,dragged)
+            if not dragged then return end
+            local v=Viewport.AbsoluteSize
+            settings.PanelWidth=math.floor(math.clamp(resizeOrigin.X+delta.X/resizeScale,520,math.max(520,math.min(920,(v.X-24)/resizeScale))))
+            settings.PanelHeight=math.floor(math.clamp(resizeOrigin.Y+delta.Y/resizeScale,380,math.max(380,math.min(760,(v.Y-24)/resizeScale))))
+            fitMain()
+        end,
+        Release=function() ui.ResizeScale=nil; fitMain(); saveSettings() end,
+    })
+end
+do
+    local function fullLabel(parent,name,text,y,size,color)
+        local t=label(parent,name,text,0,y,400,22,size or 12,color or C.Text)
+        t.Size=UDim2.new(1,-8,0,22); return t
+    end
+    fullLabel(Content,"AmountLabel","ROBUX AMOUNT",0,11)
+    ui.Balance=field(Content,"Balance",tostring(settings.Balance),0,29,280,42)
+    ui.Balance.Size=UDim2.new(1,-110,0,42); ui.Balance.TextSize=14
+    local function applyBalance()
+        local n=finite((ui.Balance.Text:gsub(",","")))
+        if not n then ui.Balance.Text=tostring(settings.Balance); setStatus("Enter a valid whole-number amount."); return end
+        settings.Balance=n; ui.Balance.Text=tostring(n); saveSettings(); setStatus("Balance saved.")
+    end
+    bind(ui.Balance.FocusLost,function(enterPressed) if enterPressed then applyBalance() end end)
+    local apply=button(Content,"Apply","",0,29,94,42,applyBalance)
+    apply.Position=UDim2.new(1,-102,0,29)
+    local applyText=label(apply,"ApplyText","APPLY",0,0,94,42,12,Color3.new(1,1,1)); applyText.TextXAlignment=Enum.TextXAlignment.Center
+    ui.ApplyFlow=create("UIGradient",{Color=ColorSequence.new(C.Blue,C.Light)},applyText)
+    local function switch(key,title,y)
+        local b=button(Content,key,"",0,y,400,48)
+        b.Size=UDim2.new(1,-8,0,48)
+        local text=label(b,"Title",title,14,0,320,48,13,C.Text); text.Size=UDim2.new(1,-88,1,0)
+        local track=create("Frame",{Name="Track",Position=UDim2.new(1,-56,0.5,-11),Size=UDim2.fromOffset(40,22),BorderSizePixel=0,ZIndex=5},b)
+        round(track,30)
+        local knob=create("Frame",{Name="Knob",Size=UDim2.fromOffset(16,16),BorderSizePixel=0,ZIndex=6},track); round(knob,30)
+        local function draw(instant)
+            local goals={BackgroundColor3=settings[key] and C.Blue or Color3.fromRGB(48,57,71)}
+            local knobGoals={Position=UDim2.fromOffset(settings[key] and 21 or 3,3),BackgroundColor3=C.Text}
+            if instant then for k,v in pairs(goals) do track[k]=v end; for k,v in pairs(knobGoals) do knob[k]=v end
+            else animate(track,goals,0.18); animate(knob,knobGoals,0.18) end
+        end
+        bind(b.Activated,function()
+            cancelPendingPurchase(); settings[key]=not settings[key]; CONFIG.RobloxPlus=settings.Plus; draw(); saveSettings()
+            if key=="Integration" then
+                if settings.Integration and installIntegration then installIntegration() elseif restoreIntegration then restoreIntegration() end
+            elseif installIntegration then installIntegration() end
+        end)
+        draw(true)
+    end
+    switch("Integration","Gifting enabled",92)
+    switch("Plus","Roblox Plus",154)
+    local keyLabel=fullLabel(Content,"KeyLabel","KEYBIND",223,11)
+    keyLabel.Size=UDim2.new(1,-110,0,22)
+    ui.Keybind=field(Content,"Keybind",settings.Keybind,0,217,86,34); ui.Keybind.Position=UDim2.new(1,-94,0,217)
+    bind(ui.Keybind.FocusLost,function()
+        local name=plain(ui.Keybind.Text)
+        if #name==1 then name=name:upper() end
+        local ok,key=pcall(function() return Enum.KeyCode[name] end)
+        if ok and key and key~=Enum.KeyCode.Unknown and key~=Enum.KeyCode.Escape then settings.Keybind=name; saveSettings() end
+        ui.Keybind.Text=settings.Keybind
+    end)
+    create("Frame",{Name="OwnedDivider",Position=UDim2.fromOffset(0,270),Size=UDim2.new(1,-8,0,1),
+        BackgroundColor3=C.Border,BackgroundTransparency=0.6,BorderSizePixel=0},Content)
+    local selector=button(Content,"OwnedFruits","",0,288,400,46)
+    selector.Size=UDim2.new(1,-8,0,46)
+    local caption=label(selector,"Title","OWNED FRUITS",14,0,300,46,12,C.Text)
+    caption.Size=UDim2.new(1,-62,1,0)
+    local arrow=label(selector,"Arrow","⌄",0,0,36,46,17,C.Muted); arrow.Position=UDim2.new(1,-43,0,0)
+    local list=create("Frame",{Name="FruitChoices",Position=UDim2.fromOffset(0,346),Size=UDim2.new(1,-8,0,0),
+        BackgroundTransparency=1,Visible=false},Content)
+    local rows,expanded={},false
+    ui.OwnedRows=rows
+    local function choicesNow()
+        local choices={}
+        for key,item in pairs(catalog) do if item.Category=="Fruits" then choices[key]=item.Name:gsub("^Permanent%s+","") end end
+        for key,value in pairs(settings.OwnedFruits) do if value then choices[key]=choices[key] or key:gsub("^Fruits:","") end end
+        return choices
+    end
+    local function commitSelection(message)
+        cancelPendingPurchase()
+        saveSettings()
+        if refreshOwnedFruits then refreshOwnedFruits() end
+        ui.UpdateOwnedList()
+        if message then setStatus(message) end
+    end
+    local all=button(list,"SelectAll","Select All",0,0,200,34,function()
+        settings.OwnedAll=true
+        refreshNative()
+        for key in pairs(choicesNow()) do settings.OwnedFruits[key]=true end
+        commitSelection("All selected. Newly loaded fruits are included.")
+    end)
+    all.Size=UDim2.new(0.5,-5,0,34)
+    local clear=button(list,"ClearSelection","Clear",0,0,200,34,function()
+        settings.OwnedAll=false
+        table.clear(settings.OwnedFruits)
+        commitSelection("Selection cleared.")
+    end)
+    clear.Position=UDim2.new(0.5,5,0,0); clear.Size=UDim2.new(0.5,-5,0,34)
+    local hint=label(list,"SelectionHint","Select All includes fruits as they load. Clear resets your selection.",0,42,400,32,11,C.Muted)
+    hint.Size=UDim2.new(1,0,0,32); hint.TextWrapped=true
+    function ui.UpdateOwnedList()
+        if not alive then return end
+        local choices=choicesNow()
+        local keys={}; local count=0
+        for key in pairs(choices) do keys[#keys+1]=key; if settings.OwnedFruits[key] then count=count+1 end end
+        table.sort(keys,function(a,b) return choices[a]:lower()<choices[b]:lower() end)
+        caption.Text="OWNED FRUITS  ·  "..tostring(count).." / "..tostring(#keys).." selected"
+        for key,row in pairs(rows) do
+            if not choices[key] then unbind(row.Connections); row.Button:Destroy(); rows[key]=nil end
+        end
+        for index,key in ipairs(keys) do
+            local row=rows[key]
+            if not row then
+                local fruitKey=key
+                local connections={}
+                local b=button(list,"FruitChoice", "",0,0,400,38,function()
+                    settings.OwnedAll=false
+                    settings.OwnedFruits[fruitKey]=not settings.OwnedFruits[fruitKey] or nil
+                    commitSelection()
+                end,connections)
+                b:SetAttribute("FruitKey",fruitKey); b.Size=UDim2.new(1,0,0,38)
+                local title=label(b,"FruitName",choices[key],12,0,340,38,12,C.Text); title.Size=UDim2.new(1,-65,1,0)
+                local check=label(b,"Check","",0,0,36,38,18,C.Blue); check.Position=UDim2.new(1,-46,0,0); check.TextXAlignment=Enum.TextXAlignment.Center
+                row={Button=b,Title=title,Check=check,Connections=connections}; rows[key]=row
+            end
+            row.Title.Text=choices[key]; row.Button.Position=UDim2.fromOffset(0,84+(index-1)*44)
+            row.Check.Text=settings.OwnedFruits[key] and "✓" or ""
+            row.Button.BackgroundTransparency=settings.OwnedFruits[key] and 0 or 0.35
+        end
+        list.Size=UDim2.new(1,-8,0,84+#keys*44)
+        Content.CanvasSize=UDim2.fromOffset(0,expanded and (442+#keys*44) or 350)
+    end
+    bind(selector.Activated,function()
+        expanded=not expanded; list.Visible=expanded; arrow.Text=expanded and "⌃" or "⌄"
+        refreshNative(); ui.UpdateOwnedList()
+        if expanded then setStatus("Choose fruits to show Owned and Equip.") end
+    end)
+    ui.UpdateOwnedList()
+end
+
+fitMain=function()
+    local v=Viewport.AbsoluteSize
+    if not alive or v.X<1 or v.Y<1 then return end
+    local w,h=settings.PanelWidth,settings.PanelHeight
+    WindowScale.Scale=ui.ResizeScale or math.max(0.1,math.min(settings.UIScale,(v.X-24)/w,(v.Y-24)/h))
+    Window.Size=UDim2.fromOffset(w,h); PanelSurface.BackgroundTransparency=settings.PanelTransparency
+    if not positioned then
+        panelPosition=Vector2.new(settings.WindowX and settings.WindowX*v.X or (v.X-w*WindowScale.Scale)/2,
+            settings.WindowY and settings.WindowY*v.Y or (v.Y-h*WindowScale.Scale)/2)
+        positioned=true
+    end
+    -- Header remains reachable even when the panel is dragged beyond the safe area.
+    panelPosition=Vector2.new(math.clamp(panelPosition.X,64-w*WindowScale.Scale,v.X-64),
+        math.clamp(panelPosition.Y,0,math.max(0,v.Y-48)))
+    if not panelTween then Window.Position=UDim2.fromOffset(panelPosition.X,panelPosition.Y) end
+    local diameter=math.min(settings.CircleSize,math.max(24,math.min(v.X,v.Y)-16))
+    CircleRoot.Size=UDim2.fromOffset(diameter,diameter)
+    if not circlePositioned then
+        circlePosition=Vector2.new(settings.CircleX and settings.CircleX*v.X or 20,settings.CircleY and settings.CircleY*v.Y or 112)
+        circlePositioned=true
+    end
+    circlePosition=Vector2.new(math.clamp(circlePosition.X,8,math.max(8,v.X-diameter-8)),math.clamp(circlePosition.Y,8,math.max(8,v.Y-diameter-8)))
+    CircleRoot.Position=UDim2.fromOffset(circlePosition.X,circlePosition.Y)
+    dot.Visible=not settings.Minimized
+end
+ui.FitMain=fitMain
+setPanelOpen=function(open)
+    if not alive then return end
+    ui.PanelTicket=ui.PanelTicket+1
+    local ticket=ui.PanelTicket
+    if panelTween then panelTween:Cancel(); panelTween=nil end
+    for _,pointer in ipairs(ui.Pointers) do pointer.Cancel() end
+    settings.Minimized=not open; saveSettings(); fitMain()
+    if open then
+        local wasVisible=Window.Visible
+        Window.Visible=true
+        if not wasVisible then Window.GroupTransparency=1; Window.Position=UDim2.fromOffset(panelPosition.X,panelPosition.Y+10) end
+        panelTween=animate(Window,{GroupTransparency=0,Position=UDim2.fromOffset(panelPosition.X,panelPosition.Y)},0.3)
+    else
+        panelTween=animate(Window,{GroupTransparency=1,Position=UDim2.fromOffset(panelPosition.X,panelPosition.Y+8)},0.22)
+    end
+    task.delay(settings.ReducedMotion and 0 or (open and 0.3 or 0.22),function()
+        if not alive or ui.PanelTicket~=ticket then return end
+        panelTween=nil; Window.Visible=open; fitMain()
+    end)
+end
+ui.SetPanelOpen=setPanelOpen
+
+do
+    local origin,held,hovered
+    local pressTween,edgeTween,surfaceTween
+    local function paint()
+        if not alive then return end
+        if pressTween then pressTween:Cancel() end
+        if edgeTween then edgeTween:Cancel() end
+        if surfaceTween then surfaceTween:Cancel() end
+        pressTween=animate(circleScale,{Scale=held and 0.92 or 1},held and 0.09 or 0.18)
+        edgeTween=animate(circleEdge,{Transparency=(held or hovered) and 0.04 or 0.24,Thickness=held and 2 or 1.4},0.14)
+        surfaceTween=animate(Circle,{BackgroundColor3=held and Color3.fromRGB(26,59,96) or (hovered and Color3.fromRGB(20,42,70) or Color3.fromRGB(13,26,46))},0.14)
+    end
+    bind(Circle.MouseEnter,function() hovered=true; paint() end)
+    bind(Circle.MouseLeave,function() hovered=false; paint() end)
+    local pointer=attachPointer(Circle,{
+        Allowed=function() return not currentModal end,
+        Press=function() origin=circlePosition; held=true; paint() end,
+        Move=function(_,delta,dragged) if dragged then circlePosition=origin+delta; fitMain() end end,
+        Release=function(point,dragged,cancelled)
+            held=false; paint()
+            local v=Viewport.AbsoluteSize
+            if v.X>0 and v.Y>0 then settings.CircleX=circlePosition.X/v.X; settings.CircleY=circlePosition.Y/v.Y; saveSettings() end
+            if cancelled or dragged then return end
+            local pos,size=CircleRoot.AbsolutePosition,CircleRoot.AbsoluteSize
+            if point.X>=pos.X and point.X<=pos.X+size.X and point.Y>=pos.Y and point.Y<=pos.Y+size.Y then
+                setPanelOpen(settings.Minimized)
+            end
+        end,
+    })
+    ui.Pointers[#ui.Pointers+1]=pointer
+    bind(Circle.Activated,function(input)
+        -- Mouse/touch activation is handled by the captured gesture, once.
+        if not input or input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch or currentModal then return end
+        setPanelOpen(settings.Minimized)
+    end)
+end
+bind(Viewport:GetPropertyChangedSignal("AbsoluteSize"),function()
+    for _,pointer in ipairs(ui.Pointers) do pointer.Cancel() end
+    fitMain()
+end)
+
+local ModalGui=own(create("ScreenGui",{Name="DiplexBloxFruitsModals",IgnoreGuiInset=true,ResetOnSpawn=false,
+    ZIndexBehavior=Enum.ZIndexBehavior.Sibling,DisplayOrder=1005},PlayerGui))
+local NotificationGui=own(create("ScreenGui",{Name="DiplexBFNotificationFallback",IgnoreGuiInset=true,ResetOnSpawn=false,DisplayOrder=1008},PlayerGui))
+local NotificationFallbackStack=create("Frame",{Name="NotificationStack",AnchorPoint=Vector2.new(0.5,0),Position=UDim2.fromScale(0.5,0.045),
+    Size=UDim2.new(1,-24,0,130),BackgroundTransparency=1},NotificationGui)
+local function closeModal(keepProcessing)
+    cancelPendingPurchase(keepProcessing==true)
+    local old=currentModal
+    if not old then return end
+    currentModal=nil; old.Dead=true
+    unbind(old.Connections or {})
+    if old.OnClose then pcall(old.OnClose) end
+    for _,clean in ipairs(old.Cleanups or {}) do pcall(clean) end
+    old.Root:Destroy()
+    if old.Others then for _,object in ipairs(old.Others) do object:Destroy() end end
+end
+local function scene(width,height,title)
+    closeModal(true)
+    local root=create("Frame",{Name="Modal",Size=UDim2.fromScale(1,1),BackgroundColor3=Color3.new(0,0,0),
+        BackgroundTransparency=1,BorderSizePixel=0},ModalGui)
+    local card=create("CanvasGroup",{Name="Card",AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.new(0.5,0,0.5,CONFIG.PurchaseSlideOffset),
+        Size=UDim2.fromOffset(width,height),BackgroundColor3=Color3.fromRGB(9,23,43),GroupTransparency=1,BorderSizePixel=0},root)
+    round(card,14); outline(card,C.Blue,0.24)
+    local scale=create("UIScale",{Scale=1},card)
+    local s={Root=root,Backdrop=root,Card=card,Connections={},Cleanups={},Dead=false,Width=width,Height=height}
+    currentModal=s
+    function s.Fit()
+        if s.Dead then return end
+        local v=Viewport.AbsoluteSize
+        scale.Scale=math.max(0.15,math.min(1,(v.X-24)/s.Width,(v.Y-24)/s.Height))
+        card.Size=UDim2.fromOffset(s.Width,s.Height)
+    end
+    bind(Viewport:GetPropertyChangedSignal("AbsoluteSize"),s.Fit,s.Connections); s.Fit()
+    s.Title=label(card,"Title",title,18,14,width-72,28,17,C.Text)
+    local close=button(card,"Close","×",width-48,12,32,32,closeModal,s.Connections,true)
+    controlFeedback(close,"close",s.Connections)
+    animate(root,{BackgroundTransparency=0.32},CONFIG.PurchaseFadeIn)
+    animate(card,{GroupTransparency=0,Position=UDim2.fromScale(0.5,0.5)},CONFIG.PurchaseFadeIn)
+    return s
+end
+bind(Input.InputBegan,function(input,processed)
+    if Input:GetFocusedTextBox() then return end
+    if input.KeyCode==Enum.KeyCode.Escape then
+        if currentModal or pendingPurchase then closeModal() else setPanelOpen(false) end
+    elseif not processed and input.KeyCode==Enum.KeyCode[settings.Keybind] then setPanelOpen(settings.Minimized) end
+end)
+do
+    local angle,phase=0,0
+    bind(Run.RenderStepped,function(dt)
+        if not alive or settings.ReducedMotion or not Gui.Enabled then return end
+        angle=(angle+dt*360/16)%360; flowing.Rotation=angle; circleFlow.Rotation=angle
+        if not settings.Minimized then phase=(phase+dt/7)%1; ui.ApplyFlow.Offset=Vector2.new(-1+phase*2,0) end
+    end)
+end
+refreshSelected(); fitMain()
+
+-- The native OwnedLabel has a zero-width root. Rebuild its captured brush/text
+-- inside each card's own price slot so expanded/recycled cards stay aligned.
+-- Original price text remains available to catalog and gifting calculations.
+do
+    local entries={}
+    local refreshing=false
+    local lastRevision=-1
+    local captions={}
+    local holders={}
+    local watchedRoot
+    local rootConnections={}
+    local pending={}
+    local pendingAll,queued=false,false
+    local function ours(object)
+        while object and object~=PlayerGui do
+            if object:GetAttribute("DiplexIntegratedCopy") or object:GetAttribute("DiplexBFScannerOwned") then return true end
+            object=object.Parent
+        end
+        return false
+    end
+    local function queueRefresh(holder)
+        if not alive then return end
+        if holder then pending[holder]=true else pendingAll=true end
+        if queued then return end
+        queued=true
+        task.defer(function()
+            queued=false
+            if not alive then return end
+            local all,work=pendingAll,pending
+            pendingAll=false; pending={}
+            if all then refreshOwnedFruits()
+            else for card in pairs(work) do refreshOwnedFruits(card) end end
+        end)
+    end
+    local function unwatchHolder(holder)
+        local record=holders[holder]
+        if not record then return end
+        holders[holder]=nil; record.Dead=true
+        unbind(record.Connections)
+        for _,connections in pairs(record.Nodes) do unbind(connections) end
+    end
+    local function watchHolder(holder)
+        if holders[holder] then return end
+        local record={Connections={},Nodes={},Dead=false}
+        holders[holder]=record
+        local function watchNode(object)
+            if record.Dead or ours(object) or record.Nodes[object] then return end
+            if not (object:IsA("TextLabel") or object:IsA("GuiButton") or object.Name=="OwnedLabel") then return end
+            local connections={}; record.Nodes[object]=connections
+            bind(object.Changed,function(property)
+                if property=="Text" or property=="Name" or (property=="Visible" and (object.Name=="OwnedLabel" or object:IsA("GuiButton"))) then
+                    queueRefresh(holder)
+                end
+            end,connections)
+            bind(object.Destroying,function() unbind(connections); record.Nodes[object]=nil end,connections)
+        end
+        for _,object in ipairs(holder:GetDescendants()) do watchNode(object) end
+        bind(holder.DescendantAdded,function(object)
+            if ours(object) then return end
+            watchNode(object); queueRefresh(holder)
+        end,record.Connections)
+        bind(holder.DescendantRemoving,function(object)
+            if ours(object) then return end
+            queueRefresh(holder)
+            task.defer(function()
+                if record.Dead then return end
+                for node,connections in pairs(record.Nodes) do
+                    if not node:IsDescendantOf(holder) then unbind(connections); record.Nodes[node]=nil end
+                end
+            end)
+        end,record.Connections)
+        bind(holder.AncestryChanged,function() queueRefresh(holder) end,record.Connections)
+    end
+    local function watchRoot(root)
+        if watchedRoot==root then return end
+        unbind(rootConnections)
+        local stale={}; for holder in pairs(holders) do stale[#stale+1]=holder end
+        for _,holder in ipairs(stale) do unwatchHolder(holder) end
+        watchedRoot=root
+        if not root then return end
+        local function changed(object)
+            if ours(object) then return end
+            local holder=object
+            while holder and holder.Parent~=root do holder=holder.Parent end
+            if holder then watchHolder(holder); queueRefresh(holder) else queueRefresh() end
+        end
+        bind(root.DescendantAdded,changed,rootConnections)
+        bind(root.DescendantRemoving,changed,rootConnections)
+        bind(root.AncestryChanged,function() queueRefresh() end,rootConnections)
+    end
+    local function genuineOwned(top)
+        local badge=top and top:FindFirstChild("OwnedLabel")
+        return badge and badge:IsA("GuiObject") and badge.Visible
+    end
+    local function restoreCaption(object,entry)
+        captions[object]=nil; entry.Dead=true; unbind(entry.Connections)
+        if object.Parent then
+            local top=path(entry.Holder,"CardButton","Profile","TopInfo")
+            object.Visible=not genuineOwned(top) and entry.RestoreVisible or false
+        end
+    end
+    local function hideCaption(object,holder,key)
+        local entry=captions[object]
+        if entry and (entry.Holder~=holder or entry.Key~=key) then restoreCaption(object,entry); entry=nil end
+        if entry then return end
+        entry={Holder=holder,Key=key,RestoreVisible=object.Visible,Connections={},Dead=false}
+        captions[object]=entry
+        local function hide()
+            if entry.Dead then return end
+            if object.Visible then entry.RestoreVisible=true; object.Visible=false end
+        end
+        bind(object:GetPropertyChangedSignal("Visible"),hide,entry.Connections)
+        hide()
+    end
+    local function restore(top,entry)
+        entries[top]=nil; entry.Dead=true
+        unbind(entry.Connections)
+        if entry.Badge then entry.Badge:Destroy() end
+        if entry.Price and entry.Price.Parent==top then
+            entry.Price.Visible=not genuineOwned(top) and entry.RestoreVisible or false
+        end
+    end
+    local function apply(top,key,price,holder)
+        local entry={Holder=holder,Key=key,Price=price,RestoreVisible=price.Visible,Connections={},Dead=false,Setting=false}
+        local slot=create("Frame",{Name="OwnedLabel_Diplex",Size=price.Size,Position=price.Position,AnchorPoint=price.AnchorPoint,
+            LayoutOrder=price.LayoutOrder,BackgroundTransparency=1,BorderSizePixel=0,ZIndex=price.ZIndex,
+            Active=false,ClipsDescendants=true,Visible=true})
+        slot:SetAttribute("DiplexBFScannerOwned",true)
+        slot:SetAttribute("DiplexIntegratedCopy",true)
+        local brush=create("ImageLabel",{Name="Background",Image="rbxassetid://82332807858397",ImageColor3=Color3.new(0,0,0),
+            ImageTransparency=0,BackgroundTransparency=1,BorderSizePixel=0,Size=UDim2.fromScale(0.6,1),
+            Position=UDim2.fromScale(0,0.5),AnchorPoint=Vector2.new(0,0.5),ScaleType=Enum.ScaleType.Stretch,ZIndex=price.ZIndex},slot)
+        local text=create("TextLabel",{Name="TextLabel",Text="(Owned)",Size=UDim2.fromScale(0.86,0.92),
+            Position=UDim2.fromScale(0.5,0.5),AnchorPoint=Vector2.new(0.5,0.5),BackgroundTransparency=1,BorderSizePixel=0,
+            Font=Enum.Font.PermanentMarker,TextColor3=Color3.fromRGB(255,209,41),TextStrokeColor3=Color3.new(0,0,0),
+            TextStrokeTransparency=0,TextScaled=true,TextWrapped=false,TextSize=8,
+            TextXAlignment=Enum.TextXAlignment.Center,TextYAlignment=Enum.TextYAlignment.Center,ZIndex=price.ZIndex+1},brush)
+        entry.Badge=slot; entries[top]=entry; slot.Parent=top
+        local function fitBrush()
+            if entry.Dead then return end
+            local size=slot.AbsoluteSize
+            if size.X>0 and size.Y>0 then
+                local width=math.min(1,size.Y*4.5/size.X)
+                -- Keep the native brush aspect ratio even in narrow card slots.
+                local height=math.min(1,size.X*width/(4.5*size.Y))
+                brush.Size=UDim2.fromScale(width,height)
+            end
+        end
+        local function syncSlot()
+            if entry.Dead then return end
+            for _,property in ipairs({"Size","Position","AnchorPoint","LayoutOrder","Rotation","ZIndex"}) do
+                if slot[property]~=price[property] then slot[property]=price[property] end
+            end
+            brush.ZIndex=price.ZIndex; text.ZIndex=price.ZIndex+1
+            fitBrush()
+        end
+        entry.Sync=syncSlot
+        for _,property in ipairs({"Size","Position","AnchorPoint","LayoutOrder","Rotation","ZIndex"}) do
+            bind(price:GetPropertyChangedSignal(property),syncSlot,entry.Connections)
+        end
+        bind(slot:GetPropertyChangedSignal("AbsoluteSize"),fitBrush,entry.Connections)
+        local function hidePrice()
+            if entry.Dead or entry.Setting then return end
+            if price.Visible then
+                entry.RestoreVisible=true
+                entry.Setting=true; price.Visible=false; entry.Setting=false
+            end
+        end
+        bind(price:GetPropertyChangedSignal("Visible"),hidePrice,entry.Connections)
+        syncSlot(); hidePrice()
+    end
+    refreshOwnedFruits=function(scope)
+        if not alive or refreshing then return end
+        refreshing=true
+        local ok,err=pcall(function()
+            local root=nativeRoot("Fruits")
+            watchRoot(root)
+            local seen,seenCaptions={},{}
+            if root then
+                for _,holder in ipairs(scope and {scope} or root:GetChildren()) do
+                    if holder.Parent==root and not ours(holder) then
+                        watchHolder(holder)
+                        local card=holder:FindFirstChild("CardButton")
+                        local item=card and upsert(readFruitCard(card))
+                        if item then followCard(card,item) end
+                        local top=card and path(card,"Profile","TopInfo")
+                        if top then
+                            local key=item and item.Key
+                            local selected=key and settings.OwnedFruits[key]==true
+                            local price=top:FindFirstChild("Price")
+                            local entry=entries[top]
+                            local wanted=selected and not genuineOwned(top) and price and price:IsA("GuiObject")
+                            if entry and (not wanted or entry.Key~=key or entry.Price~=price or not entry.Badge.Parent) then
+                                restore(top,entry); entry=nil
+                            end
+                            if wanted then
+                                seen[top]=true
+                                if not entry then apply(top,key,price,holder) else entry.Sync() end
+                            end
+                            if selected then
+                                for _,object in ipairs(holder:GetDescendants()) do
+                                    if not ours(object) and object:IsA("TextLabel") and textOf(object):lower():gsub("%s+"," ")=="unlock permanently" then
+                                        hideCaption(object,holder,key); seenCaptions[object]=true
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            local stale={}
+            for top,entry in pairs(entries) do
+                if (not scope or entry.Holder==scope or entry.Holder.Parent~=root) and not seen[top] then stale[#stale+1]={top,entry} end
+            end
+            for _,pair in ipairs(stale) do restore(pair[1],pair[2]) end
+            stale={}
+            for object,entry in pairs(captions) do
+                if (not scope or entry.Holder==scope or entry.Holder.Parent~=root) and not seenCaptions[object] then stale[#stale+1]={object,entry} end
+            end
+            for _,pair in ipairs(stale) do restoreCaption(pair[1],pair[2]) end
+            stale={}
+            for holder in pairs(holders) do if holder.Parent~=root then stale[#stale+1]=holder end end
+            for _,holder in ipairs(stale) do unwatchHolder(holder) end
+            if refreshOwnedControls then refreshOwnedControls(scope) end
+            if ui.UpdateOwnedList and lastRevision~=catalogRevision then
+                lastRevision=catalogRevision; ui.UpdateOwnedList()
+            end
+        end)
+        refreshing=false
+        if not ok then warn("[Diplex] Owned labels:",err) end
+    end
+    -- Catch the entire shop being created/replaced, including while gifting is off.
+    bind(PlayerGui.DescendantAdded,function(object)
+        if ours(object) or (watchedRoot and object:IsDescendantOf(watchedRoot)) then return end
+        local ancestor=object
+        while ancestor and ancestor~=PlayerGui do
+            if ancestor.Name=="FruitShopAndDealer" then queueRefresh(); return end
+            ancestor=ancestor.Parent
+        end
+    end)
+    clearOwnedFruits=function()
+        pendingAll=false; pending={}
+        watchRoot(nil)
+        local stale={}
+        for top,entry in pairs(entries) do stale[#stale+1]={top,entry} end
+        for _,pair in ipairs(stale) do restore(pair[1],pair[2]) end
+        stale={}
+        for object,entry in pairs(captions) do stale[#stale+1]={object,entry} end
+        for _,pair in ipairs(stale) do restoreCaption(pair[1],pair[2]) end
+    end
+end
+
+
+local createPurchasePlusBanner = (function()
+local CONFIG = {
+    GuiName = "DiplexPlusBannerStandalone",
+    Width = 524,
+    HoverExpands = false, -- matches the reference: hover highlights; click expands
+    OpenDelay = 0.10,
+    CloseDelay = 0.14,
+    AnimationTime = 0.22,
+    ReducedMotion = false,
+    ToggleKey = Enum.KeyCode.RightShift,
+    PlusGlyph = utf8.char(0xE003),
+    RobuxImage = "", -- native Robux glyph from the supplied script
+    FontFamily = "rbxasset://fonts/families/BuilderSans.json",
+-- Alternative matching the supplied script: fonts/families/GothamSSm.json
+    Subtotal = 0,
+    DiscountPercent = 20,
+    FinalPrice = nil,
+}
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local COLOR = {
+    Surface = Color3.fromRGB(27, 29, 33),
+    Hover = Color3.fromRGB(42, 44, 51),
+    Press = Color3.fromRGB(49, 52, 60),
+    Border = Color3.fromRGB(62, 65, 73),
+    BorderHover = Color3.fromRGB(86, 90, 101),
+    Text = Color3.fromRGB(242, 243, 245),
+    Muted = Color3.fromRGB(188, 192, 201),
+    Quiet = Color3.fromRGB(119, 123, 133),
+    Blue = Color3.fromRGB(51, 95, 222),
+    BlueHover = Color3.fromRGB(63, 111, 247),
+}
+local ROBUX = utf8.char(0xE002)
+local COLLAPSED_HEIGHT, EXPANDED_HEIGHT = 44, 172
+local FONT = {}
+for _, weight in ipairs({"Regular", "Medium", "SemiBold", "Bold"}) do
+    local ok, face = pcall(function()
+        return Font.new(CONFIG.FontFamily, Enum.FontWeight[weight], Enum.FontStyle.Normal)
+    end)
+    FONT[weight] = ok and face or Font.fromEnum(Enum.Font.Gotham)
+end
+local function create(class, parent, props)
+    local object = Instance.new(class)
+    for key, value in pairs(props or {}) do object[key] = value end
+    object.Parent = parent
+    return object
+end
+local function corner(parent, radius)
+    return create("UICorner", parent, {CornerRadius = UDim.new(0, radius)})
+end
+local function frame(parent, name, size, position)
+    return create("Frame", parent, {
+        Name = name, Size = size, Position = position or UDim2.new(),
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+    })
+end
+local function label(parent, name, value, size, weight, color)
+    return create("TextLabel", parent, {
+        Name = name, Text = value, FontFace = FONT[weight or "Regular"],
+        TextSize = size or 14, TextColor3 = color or COLOR.Text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+        RichText = false,
+    })
+end
+local function formatNumber(value)
+    local text = string.format("%.0f", value)
+    local formatted = text:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    return (formatted:gsub("^,", ""))
+end
+local function finite(value, name)
+    local number = tonumber(value)
+    assert(number and number == number and math.abs(number) < math.huge,
+        name .. " must be a finite number")
+    return number
+end
+local function prices(subtotal, percent, explicitTotal)
+    subtotal = math.max(0, math.floor(finite(subtotal, "Subtotal")))
+    assert(subtotal <= 9007199254740991, "Subtotal exceeds precise integer range")
+    percent = math.clamp(finite(percent, "DiscountPercent"), 0, 100)
+-- Reference rounding: 2159 -> saving 215 -> total 1944.
+    local saving = math.floor(subtotal * percent / 100 + 0.0000001)
+    local total = subtotal - saving
+    if explicitTotal ~= nil then
+        total = math.clamp(math.floor(finite(explicitTotal, "FinalPrice")), 0, subtotal)
+        saving = subtotal - total
+    end
+    return {Subtotal = subtotal, DiscountPercent = percent, Savings = saving,
+        Total = total, ExplicitTotal = explicitTotal ~= nil}
+end
+-- Each widget owns its connections and tweens. Destroying its parent cleans up.
+local function lifetime()
+    local scope = {Dead = false, Connections = {}, Tweens = {}}
+    function scope:Connect(signal, callback)
+        local connection = signal:Connect(function(...)
+            if not self.Dead then callback(...) end
+        end)
+        table.insert(self.Connections, connection)
+        return connection
+    end
+    function scope:Animate(object, properties, duration)
+        if self.Dead then return end
+        if self.Tweens[object] then
+            self.Tweens[object]:Cancel()
+            self.Tweens[object] = nil
+        end
+        duration = (settings.ReducedMotion or CONFIG.ReducedMotion) and 0 or (duration or CONFIG.AnimationTime)
+        if duration <= 0 then
+            for key, value in pairs(properties) do object[key] = value end
+        else
+            local tween = TweenService:Create(object,
+                TweenInfo.new(duration, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), properties)
+            self.Tweens[object] = tween
+            tween:Play()
+        end
+    end
+    function scope:Destroy()
+        if self.Dead then return end
+        self.Dead = true
+        for _, connection in ipairs(self.Connections) do connection:Disconnect() end
+        for _, tween in pairs(self.Tweens) do tween:Cancel() end
+        table.clear(self.Connections)
+        table.clear(self.Tweens)
+    end
+    return scope
+end
+local function icon(parent, kind, size, scope, color)
+    local holder = frame(parent, kind .. "Icon", UDim2.fromOffset(size, size))
+    if kind == "Plus" then
+        local glyph = label(holder, "PlusGlyph", CONFIG.PlusGlyph, size, "SemiBold", color)
+        glyph.Size = UDim2.fromScale(1, 1)
+        glyph.TextXAlignment = Enum.TextXAlignment.Center
+        glyph.Font = Enum.Font.SourceSansSemibold
+    elseif CONFIG.RobuxImage ~= "" then
+        create("ImageLabel", holder, {
+            Name = "RobuxThumbnail", Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1, BorderSizePixel = 0,
+            Image = CONFIG.RobuxImage, ImageColor3 = color or COLOR.Text,
+            ScaleType = Enum.ScaleType.Fit,
+        })
+    else
+        local glyph = label(holder, "RobuxGlyph", ROBUX, size, "SemiBold", color)
+        glyph.Size = UDim2.fromScale(1, 1)
+        glyph.TextXAlignment = Enum.TextXAlignment.Center
+        glyph.Font = Enum.Font.SourceSansSemibold
+    end
+    return holder
+end
+local function horizontal(parent, padding, alignment)
+    return create("UIListLayout", parent, {
+        FillDirection = Enum.FillDirection.Horizontal,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
+        HorizontalAlignment = alignment or Enum.HorizontalAlignment.Left,
+        SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, padding),
+    })
+end
+local function money(parent, name, textSize, weight, color, scope, prefix)
+    local row = frame(parent, name, UDim2.fromOffset(0, 30))
+    row.AutomaticSize = Enum.AutomaticSize.X
+    horizontal(row, 5)
+    if prefix then
+        local sign = label(row, "Prefix", prefix, textSize, weight, color)
+        sign.Size = UDim2.fromOffset(0, 30)
+        sign.AutomaticSize = Enum.AutomaticSize.X
+        sign.LayoutOrder = 1
+    end
+    local glyph = icon(row, "Robux", textSize, scope, color)
+    glyph.LayoutOrder = 2
+    local number = label(row, "Amount", "0", textSize, weight, color)
+    number.Size = UDim2.fromOffset(0, 30)
+    number.AutomaticSize = Enum.AutomaticSize.X
+    number.LayoutOrder = 3
+    return row, number
+end
+local function createBanner(parent, options)
+    options = options or {}
+    local metricScale = math.clamp(tonumber(options.MetricScale) or 1, 1, 2)
+    local data = prices(options.Subtotal or CONFIG.Subtotal,
+        options.DiscountPercent or CONFIG.DiscountPercent, options.FinalPrice)
+    local scope = lifetime()
+    local root = frame(parent, "PlusBanner", UDim2.new(1, 0, 0, COLLAPSED_HEIGHT))
+    root.BackgroundColor3 = COLOR.Surface
+    root.BackgroundTransparency = 0
+    root.ClipsDescendants = true
+    root.Active = true
+    root.LayoutOrder = options.LayoutOrder or 0
+    corner(root, 13)
+    local stroke = create("UIStroke", root, {
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Color = COLOR.Border, Thickness = 1, Transparency = 0.12,
+    })
+    local header = create("TextButton", root, {
+        Name = "ToggleBreakdown", Text = "", Size = UDim2.new(1, 0, 0, 44),
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+        AutoButtonColor = false, Selectable = true, Active = true,
+    })
+-- The reference has flat vertical ends on the inset hover fill.
+-- Only the outer border is rounded; do not add a UICorner to this fill.
+    local highlight = frame(header, "HoverFill", UDim2.new(1, -26, 1, -2), UDim2.fromOffset(13, 1))
+    highlight.BackgroundColor3 = COLOR.Hover
+    highlight.BackgroundTransparency = 1
+    local plus = icon(header, "Plus", 20 * metricScale, scope, COLOR.Text)
+    plus.AnchorPoint = Vector2.new(0, 0.5)
+    plus.Position = UDim2.new(0, 18, 0.5, 0)
+    local summaryX = math.max(54, 18 + 20 * metricScale + 12)
+    local summary = frame(header, "Summary", UDim2.new(1, -summaryX - 48, 1, 0), UDim2.fromOffset(summaryX, 0))
+    horizontal(summary, 7)
+    local savingWord = label(summary, "Saving", "Saving", 14 * metricScale, "Bold")
+    savingWord.Size = UDim2.fromOffset(0, 30)
+    savingWord.AutomaticSize = Enum.AutomaticSize.X
+    savingWord.LayoutOrder = 1
+    local summaryRobux = icon(summary, "Robux", 14 * metricScale, scope)
+    summaryRobux.LayoutOrder = 2
+    local savingText = label(summary, "AmountWithPlus", "", 14 * metricScale, "Bold")
+    savingText.Size = UDim2.fromOffset(0, 30)
+    savingText.AutomaticSize = Enum.AutomaticSize.X
+    savingText.LayoutOrder = 3
+    local chevron = frame(header, "Chevron", UDim2.fromOffset(18, 18), UDim2.new(1, -29, 0.5, 0))
+    chevron.AnchorPoint = Vector2.new(0.5, 0.5)
+    create("UIScale", chevron, {Scale = math.min(metricScale, 1.25)})
+    for index, angle in ipairs({45, -45}) do
+        local bar = frame(chevron, "Arm" .. index, UDim2.fromOffset(10, 2))
+        bar.AnchorPoint = Vector2.new(0.5, 0.5)
+        bar.Position = UDim2.fromOffset(index == 1 and 5.5 or 12.5, 9)
+        bar.Rotation = angle
+        bar.BackgroundTransparency = 0
+        bar.BackgroundColor3 = COLOR.Muted
+        corner(bar, 1)
+    end
+    local detail = create("CanvasGroup", root, {
+        Name = "Breakdown", Position = UDim2.fromOffset(0, 44),
+        Size = UDim2.new(1, 0, 0, EXPANDED_HEIGHT - 44),
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+        GroupTransparency = 1, Visible = false,
+    })
+    local function detailRow(name, caption, y, bold, prefix)
+        local row = frame(detail, name, UDim2.new(1, -32, 0, 30), UDim2.fromOffset(16, y))
+        local captionLabel = label(row, "Caption", caption, (bold and 15 or 13) * math.min(metricScale, 1.85),
+            bold and "Bold" or "Medium", bold and COLOR.Text or COLOR.Muted)
+        captionLabel.Size = UDim2.new(0.6, 0, 1, 0)
+        local amount, text = money(row, "Price", (bold and 15 or 13) * math.min(metricScale, 1.85),
+            bold and "SemiBold" or "Medium", bold and COLOR.Text or COLOR.Muted, scope, prefix)
+        amount.AnchorPoint = Vector2.new(1, 0)
+        amount.Position = UDim2.fromScale(1, 0)
+        captionLabel.TextScaled = true
+        captionLabel.TextWrapped = false
+        create("UITextSizeConstraint", captionLabel, {
+            MinTextSize = 11, MaxTextSize = math.ceil((bold and 15 or 13) * math.min(metricScale, 1.85)),
+        })
+        local function fitCaption()
+            if scope.Dead or row.AbsoluteSize.X <= 0 then return end
+            local available = math.clamp(1 - (amount.AbsoluteSize.X + 16) / row.AbsoluteSize.X, 0.1, 0.78)
+            captionLabel.Size = UDim2.new(available, 0, 1, 0)
+        end
+        scope:Connect(amount:GetPropertyChangedSignal("AbsoluteSize"), fitCaption)
+        scope:Connect(row:GetPropertyChangedSignal("AbsoluteSize"), fitCaption)
+        task.defer(fitCaption)
+        return text, captionLabel
+    end
+    local subtotalText = detailRow("Subtotal", "Subtotal", 4, false)
+    local discountText, discountLabel = detailRow("Discount", "Plus benefit", 38, false, "-")
+    local divider = frame(detail, "Divider", UDim2.new(1, -32, 0, 1), UDim2.fromOffset(16, 76))
+    divider.BackgroundTransparency = 0
+    divider.BackgroundColor3 = COLOR.Border
+    local totalText = detailRow("Total", "Total", 86, true)
+    local progress = create("NumberValue", root, {Name = "Expansion", Value = 0})
+    local changed = create("BindableEvent", root, {Name = "HeightChanged"})
+    local api = {Root = root, Header = header, HeightChanged = changed.Event}
+    local inside, headerInside, focused, pinned, suppressHover, pressed = false, false, false, false, false, false
+    local expanded, version = false, 0
+    local hoverExpands = options.HoverExpands
+    if hoverExpands == nil then hoverExpands = CONFIG.HoverExpands end
+    local function updateText()
+        savingText.Text = formatNumber(data.Savings) .. " with Plus"
+        subtotalText.Text = formatNumber(data.Subtotal)
+        discountText.Text = formatNumber(data.Savings)
+        totalText.Text = formatNumber(data.Total)
+-- Show a percentage only when it matches the exact catalog saving.
+        local expected = math.floor(data.Subtotal * data.DiscountPercent / 100 + 0.0000001)
+        discountLabel.Text = (not data.ExplicitTotal or expected == data.Savings)
+            and ("Plus benefit (" .. tostring(data.DiscountPercent) .. "% off)")
+            or "Plus benefit"
+    end
+    local function draw()
+        local alpha = progress.Value
+        local height = COLLAPSED_HEIGHT + (EXPANDED_HEIGHT - COLLAPSED_HEIGHT) * alpha
+        root.Size = UDim2.new(root.Size.X.Scale, root.Size.X.Offset, 0, height)
+        detail.Visible = alpha > 0.001
+        detail.GroupTransparency = 1 - math.clamp(alpha, 0, 1)
+        chevron.Rotation = -180 * alpha
+        changed:Fire(height)
+    end
+    local function paint()
+        local active = headerInside or focused
+        scope:Animate(highlight, {
+            BackgroundTransparency = active and 0 or 1,
+            BackgroundColor3 = pressed and COLOR.Press or COLOR.Hover,
+        }, 0.12)
+        scope:Animate(stroke, {Color = active and COLOR.BorderHover or COLOR.Border}, 0.12)
+    end
+    local function setExpanded(value, instant)
+        value = value == true
+        expanded = value
+        root:SetAttribute("Expanded", value)
+        scope:Animate(progress, {Value = value and 1 or 0}, instant and 0 or CONFIG.AnimationTime)
+    end
+    local function refresh(delay)
+        version = version + 1
+        local token = version
+        local function apply()
+            if scope.Dead or token ~= version then return end
+            local desired = pinned or (hoverExpands and (inside or focused) and not suppressHover)
+            if desired ~= expanded then setExpanded(desired) end
+        end
+        if delay and delay > 0 then task.delay(delay, apply) else apply() end
+        paint()
+    end
+    scope:Connect(progress.Changed, draw)
+    scope:Connect(header.MouseEnter, function() headerInside = true; paint() end)
+    scope:Connect(header.MouseLeave, function() headerInside = false; paint() end)
+    scope:Connect(root.MouseEnter, function()
+        inside = true
+        refresh(CONFIG.OpenDelay)
+    end)
+    scope:Connect(root.MouseLeave, function()
+        inside, headerInside, pressed, suppressHover = false, false, false, false
+        refresh(CONFIG.CloseDelay)
+    end)
+    scope:Connect(header.SelectionGained, function() focused = true; refresh(0) end)
+    scope:Connect(header.SelectionLost, function() focused = false; refresh(CONFIG.CloseDelay) end)
+    scope:Connect(header.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            pressed = true
+            paint()
+        end
+    end)
+    scope:Connect(header.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            pressed = false
+            paint()
+        end
+    end)
+    scope:Connect(header.Activated, function()
+        if options.CanActivate and not options.CanActivate() then return end
+        pinned = not expanded
+        suppressHover = not pinned
+        pressed = false
+        refresh(0)
+    end)
+    scope:Connect(root.Destroying, function() scope:Destroy() end)
+    function api:SetPrices(subtotal, percent, finalPrice)
+        if scope.Dead then return end
+        data = prices(subtotal, percent == nil and data.DiscountPercent or percent, finalPrice)
+        updateText()
+    end
+    function api:GetPrices()
+        return {Subtotal = data.Subtotal, DiscountPercent = data.DiscountPercent,
+            Savings = data.Savings, Total = data.Total}
+    end
+    function api:SetExpanded(value, instant)
+        if scope.Dead then return end
+        version = version + 1
+        pinned, suppressHover = value == true, value ~= true
+        setExpanded(value, instant)
+    end
+    function api:ResetInteraction()
+        if scope.Dead then return end
+        inside, headerInside, focused, pinned, suppressHover, pressed = false, false, false, false, false, false
+        version = version + 1
+        setExpanded(false, true)
+        paint()
+    end
+    function api:Destroy()
+        if scope.Dead then return end
+        scope:Destroy()
+        root:Destroy()
+    end
+    updateText()
+    draw()
+    root:SetAttribute("Expanded", false)
+    return api
+end
+return createBanner
+end)()
+
+local function spacePurchaseItemText(details, buyButton)
+    if details:GetAttribute("DiplexNameAligned") then return true end
+    local itemFrame = details:FindFirstChild("ItemDetailsFrame")
+    local itemName = itemFrame and itemFrame:FindFirstChild("ItemName")
+    local priceRow = itemFrame and itemFrame:FindFirstChild("ItemDetails")
+    local itemCost = priceRow and priceRow:FindFirstChild("ItemCost")
+    if not itemName or not priceRow or not itemCost then return false end
+    local unit, ancestor = 1, itemFrame
+    while ancestor do
+        for _, child in ipairs(ancestor:GetChildren()) do
+            if child:IsA("UIScale") then unit = unit * child.Scale end
+        end
+        ancestor = ancestor.Parent
+    end
+    unit = math.max(unit, 0.001)
+    local frameSize = itemFrame.AbsoluteSize
+    if frameSize.X <= 0 or frameSize.Y <= 0 or buyButton.AbsoluteSize.X <= 0
+        or itemName.AbsoluteSize.Y <= 0 or itemCost.AbsoluteSize.Y <= 0 then return false end
+    local boxes = {}
+    for _, child in ipairs(itemFrame:GetChildren()) do
+        if child:IsA("GuiObject") then
+            boxes[#boxes + 1] = {
+                Object = child,
+                X = (child.AbsolutePosition.X - itemFrame.AbsolutePosition.X) / unit,
+                Y = (child.AbsolutePosition.Y - itemFrame.AbsolutePosition.Y) / unit,
+                Width = child.AbsoluteSize.X / unit,
+                Height = child.AbsoluteSize.Y / unit,
+            }
+        end
+    end
+    local priceCenter = (itemCost.AbsolutePosition.Y - itemFrame.AbsolutePosition.Y
+        + itemCost.AbsoluteSize.Y * 0.5) / unit
+    local referenceScale = (buyButton.AbsoluteSize.X / unit) / 524
+    local targetGap = math.max(32, 32 * referenceScale)
+    local titleTextSize = math.max(20, 20 * referenceScale)
+    local titleHeight = math.max(28, titleTextSize + 6)
+    local titleTop = priceCenter - targetGap - titleHeight * 0.5
+    local availableNameWidth = (buyButton.AbsolutePosition.X + buyButton.AbsoluteSize.X
+        - itemName.AbsolutePosition.X) / unit
+    -- Preserve the measured footprint and the price location; detach only this
+    -- two-line layout so it cannot pull the name back down after positioning it.
+    for _, child in ipairs(itemFrame:GetChildren()) do
+        if child:IsA("UIListLayout") then child:Destroy() end
+    end
+    itemFrame.AutomaticSize = Enum.AutomaticSize.None
+    itemFrame.Size = UDim2.fromOffset(frameSize.X / unit, frameSize.Y / unit)
+    itemFrame.ClipsDescendants = false
+    for _, box in ipairs(boxes) do
+        local child = box.Object
+        child.AutomaticSize = Enum.AutomaticSize.None
+        child.AnchorPoint = Vector2.new(0, 0)
+        if child == itemName then
+            child.Position = UDim2.fromOffset(box.X, titleTop)
+            child.Size = UDim2.fromOffset(math.max(box.Width, availableNameWidth), titleHeight)
+        else
+            child.Position = UDim2.fromOffset(box.X, box.Y)
+            child.Size = UDim2.fromOffset(box.Width, box.Height)
+        end
+    end
+    -- The same label still receives live product-name changes.
+    itemName.ClipsDescendants = false
+    itemName.TextScaled = false
+    itemName.TextSize = titleTextSize
+    itemName.TextWrapped = false
+    itemName.TextTruncate = Enum.TextTruncate.AtEnd
+    itemName.TextXAlignment = Enum.TextXAlignment.Left
+    itemName.TextYAlignment = Enum.TextYAlignment.Center
+    priceRow.ClipsDescendants = false
+    itemCost.AutomaticSize = Enum.AutomaticSize.X
+    itemCost.TextScaled = false
+    itemCost.TextSize = math.max(18, 18 * referenceScale)
+    itemCost.TextYAlignment = Enum.TextYAlignment.Center
+    itemCost.TextWrapped = false
+    itemCost.TextTruncate = Enum.TextTruncate.None
+    details:SetAttribute("DiplexNameAligned", true)
+    return true
+end
+
+
+local function mountNativePurchasePlus(sheet, buyButton, containers, initialPrices)
+    local content = sheet:FindFirstChild("Content")
+    local actions = content and content:FindFirstChild("Actions")
+    assert(content and actions, "Purchase content/actions are missing")
+    assert(sheet.AbsoluteSize.X > 0 and buyButton.AbsoluteSize.X > 0, "Purchase has no measured size")
+    local dead, connections, saved, detached = false, {}, {}, {}
+    local function remember(object, property)
+        saved[#saved + 1] = {Object = object, Property = property, Value = object[property]}
+    end
+    local function set(object, property, value)
+        remember(object, property)
+        object[property] = value
+    end
+    local unit = 1
+    local ancestor = sheet
+    while ancestor do
+        for _, child in ipairs(ancestor:GetChildren()) do
+            if child:IsA("UIScale") then unit = unit * child.Scale end
+        end
+        ancestor = ancestor.Parent
+    end
+    unit = math.max(unit, 0.001)
+    local width, baseHeight = sheet.AbsoluteSize.X / unit, sheet.AbsoluteSize.Y / unit
+    local contentX = (content.AbsolutePosition.X - sheet.AbsolutePosition.X) / unit
+    local contentY = (content.AbsolutePosition.Y - sheet.AbsolutePosition.Y) / unit
+    local contentWidth, contentHeight = content.AbsoluteSize.X / unit, content.AbsoluteSize.Y / unit
+    local buttonX = (buyButton.AbsolutePosition.X - sheet.AbsolutePosition.X) / unit
+    local buttonY = (buyButton.AbsolutePosition.Y - sheet.AbsolutePosition.Y) / unit
+    local bannerRatio = (buyButton.AbsoluteSize.X / unit) / 524
+    local nativeBuyText = buyButton:FindFirstChild("Text")
+    local nativeTextSize = nativeBuyText and nativeBuyText:IsA("TextLabel") and nativeBuyText.TextSize or 16
+    local metricScale = math.clamp((18 / 14) / math.max(bannerRatio, 0.1), 1.25, 2)
+    local actionsY = (actions.AbsolutePosition.Y - content.AbsolutePosition.Y) / unit
+    local boxes = {}
+    for _, child in ipairs(content:GetChildren()) do
+        if child:IsA("GuiObject") then
+            boxes[#boxes + 1] = {
+                Object = child,
+                X = (child.AbsolutePosition.X - content.AbsolutePosition.X) / unit,
+                Y = (child.AbsolutePosition.Y - content.AbsolutePosition.Y) / unit,
+                W = child.AbsoluteSize.X / unit, H = child.AbsoluteSize.Y / unit,
+            }
+        end
+    end
+    for _, container in ipairs(containers or {}) do
+        set(container, "ClipsDescendants", false)
+    end
+    local resizeContainers = {}
+    for _, container in ipairs(containers or {}) do
+        -- Full-screen containers remain full-screen. Only card-sized holders grow.
+        local height = container.AbsoluteSize.Y / unit
+        if height > 0 and math.abs(height - baseHeight) < 8 then
+            resizeContainers[#resizeContainers + 1] = {Object = container, Height = height}
+        end
+    end
+    local function detachLayout(parent)
+        for _, child in ipairs(parent:GetChildren()) do
+            if child:IsA("UIListLayout") or child:IsA("UIGridLayout")
+                or child:IsA("UIPadding") or child:IsA("UIAspectRatioConstraint") then
+                detached[#detached + 1] = {Object = child, Parent = parent}
+                child.Parent = nil
+            elseif child:IsA("UISizeConstraint") then
+                set(child, "MaxSize", Vector2.new(child.MaxSize.X, 100000))
+            end
+        end
+    end
+    detachLayout(sheet)
+    detachLayout(content)
+    set(sheet, "AnchorPoint", Vector2.new(0.5, 0.5))
+    set(sheet, "Position", UDim2.fromScale(0.5, 0.5))
+    set(sheet, "AutomaticSize", Enum.AutomaticSize.None)
+    remember(sheet, "Size")
+    set(content, "AutomaticSize", Enum.AutomaticSize.None)
+    set(content, "AnchorPoint", Vector2.new(0, 0))
+    set(content, "Position", UDim2.fromOffset(contentX, contentY))
+    remember(content, "Size")
+    for _, box in ipairs(boxes) do
+        set(box.Object, "AutomaticSize", Enum.AutomaticSize.None)
+        set(box.Object, "AnchorPoint", Vector2.new(0, 0))
+        set(box.Object, "Position", UDim2.fromOffset(box.X, box.Y))
+        set(box.Object, "Size", UDim2.fromOffset(box.W, box.H))
+    end
+    for _, entry in ipairs(resizeContainers) do
+        remember(entry.Object, "Size")
+    end
+    local slot = create("Frame", {
+        Name = "DiplexPurchasePlusSlot", BackgroundTransparency = 1, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(buttonX, buttonY), Size = UDim2.fromOffset(524, 44),
+        ZIndex = math.max(content.ZIndex + 1, buyButton.ZIndex),
+    }, sheet)
+    create("UIScale", {Scale = bannerRatio}, slot)
+    local banner = createPurchasePlusBanner(slot, {
+        Subtotal = initialPrices.Subtotal, DiscountPercent = initialPrices.Percent,
+        FinalPrice = initialPrices.Total, HoverExpands = false, MetricScale = metricScale,
+    })
+    local fitScale = create("UIScale", {Name = "DiplexPlusViewportFit", Scale = 1}, sheet)
+    local currentHeight, enabled = 44, CONFIG.RobloxPlus == true
+    local function layout()
+        if dead then return end
+        local extra = enabled and (currentHeight + 34) * bannerRatio or 0
+        slot.Visible = enabled
+        slot.Size = UDim2.fromOffset(524, currentHeight)
+        sheet.Size = UDim2.fromOffset(width, baseHeight + extra)
+        content.Size = UDim2.fromOffset(contentWidth, contentHeight + extra)
+        actions.Position = UDim2.fromOffset(actions.Position.X.Offset, actionsY + extra)
+        for _, entry in ipairs(resizeContainers) do
+            local size = entry.Object.Size
+            entry.Object.Size = UDim2.new(size.X.Scale, size.X.Offset, 0, entry.Height + extra)
+        end
+        local camera = workspace.CurrentCamera
+        local bounds = camera and camera.ViewportSize
+        -- All children, including Buy and Plus, share this scale on small screens.
+        fitScale.Scale = bounds and math.max(0.05, math.min(1,
+            (bounds.X - 32) / (width * unit),
+            (bounds.Y - 32) / ((baseHeight + extra) * unit))) or 1
+    end
+    local api = {}
+    function api:Update(data, visible)
+        if dead then return end
+        enabled = visible == true
+        banner:SetPrices(data.Subtotal, data.Percent, data.Total)
+        if not enabled then banner:ResetInteraction() end
+        layout()
+    end
+    function api:Destroy()
+        if dead then return end
+        dead = true
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+        banner:Destroy()
+        slot:Destroy()
+        fitScale:Destroy()
+        for index = #saved, 1, -1 do
+            local entry = saved[index]
+            pcall(function() entry.Object[entry.Property] = entry.Value end)
+        end
+        for _, entry in ipairs(detached) do
+            pcall(function() entry.Object.Parent = entry.Parent end)
+        end
+    end
+    connections[#connections + 1] = banner.HeightChanged:Connect(function(height)
+        currentHeight = height
+        layout()
+    end)
+    local cameraConnection
+    local function bindCamera()
+        if cameraConnection then cameraConnection:Disconnect() end
+        local camera = workspace.CurrentCamera
+        cameraConnection = camera and camera:GetPropertyChangedSignal("ViewportSize"):Connect(layout) or nil
+        if cameraConnection then connections[#connections + 1] = cameraConnection end
+        layout()
+    end
+    connections[#connections + 1] = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindCamera)
+    connections[#connections + 1] = sheet.Destroying:Connect(function() api:Destroy() end)
+    bindCamera()
+    layout()
+    return api
+end
+
+
+notificationAPI=(function()
+local CONFIG = {
+    Item = "Permanent Control",
+    Recipient = "doesnitaay",
+    Duration = 6,                 -- Seconds; 0 keeps it visible until Clear().
+    ShowOnExecute = false,
+    Device = "Auto",             -- "Auto", "PC", or "Mobile"
+    PCTextSize = 40,
+    MobileTextSize = 28,
+    UseGameFont = true,
+    TextColor = Color3.fromRGB(245, 245, 245),
+    ItemColor = Color3.fromRGB(255, 222, 0),
+    ShowSuccess = true,
+    SuccessDelay = 3,             -- Seconds after the sending message appears.
+    SuccessText = "Gift sent successfully!",
+    SuccessColor = Color3.fromRGB(0, 230, 105),
+    LineGap = 4,
+    OutlineColor = Color3.fromRGB(12, 12, 12),
+    OutlineThickness = 2,
+    FadeTime = 0.16,
+}
+
+local Players = game:GetService("Players")
+local Input = game:GetService("UserInputService")
+local TextService = game:GetService("TextService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+if not player then
+    warn("[Diplex] This notification must run on the client.")
+    return
+end
+
+local environment = _G
+if type(getgenv) == "function" then
+    environment = getgenv()
+end
+
+local previous = environment.DiplexBFIntegratedNotifications
+if type(previous) == "table" and previous.Owner == "DiplexBFIntegratedNotificationV3"
+    and type(previous.Clear) == "function" then
+    previous.Clear()
+end
+
+local API = { Owner = "DiplexBFIntegratedNotificationV3", Config = CONFIG }
+environment.DiplexBFIntegratedNotifications = API
+local current
+local generation = 0
+
+local function escape(text)
+    text = tostring(text):gsub("[\r\n\t]", " ")
+    text = text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+    return text:gsub('"', "&quot;"):gsub("'", "&apos;")
+end
+
+local function isMobile()
+    if CONFIG.Device ~= "Auto" then
+        return CONFIG.Device == "Mobile"
+    end
+    local ok, preferred = pcall(function() return Input.PreferredInput end)
+    if ok then
+        return preferred == Enum.PreferredInput.Touch
+    end
+    return Input.TouchEnabled and not Input.MouseEnabled
+end
+
+local function getStack()
+    local notifications=PlayerGui:FindFirstChild("Notifications")
+    local stack=notifications and notifications:FindFirstChild("NotificationStack")
+    if stack and stack:IsA("GuiObject") then return stack end
+    return NotificationFallbackStack
+end
+
+local function findGameFont(stack)
+    local fallback
+    for _, object in ipairs(stack:GetDescendants()) do
+        if object:IsA("TextLabel") and object.Visible and object.Text ~= ""
+            and not object:GetAttribute("DiplexNotification") then
+            if object.ContentText:find("Sending gift", 1, true) then
+                return object.FontFace
+            end
+            fallback = fallback or object.FontFace
+        end
+    end
+    return fallback
+end
+
+local function inheritedScale(object)
+    local scale = 1
+    while object and not object:IsA("PlayerGui") do
+        for _, child in ipairs(object:GetChildren()) do
+            if child:IsA("UIScale") then scale = scale * child.Scale end
+        end
+        object = object.Parent
+    end
+    return math.max(scale, 0.001)
+end
+
+function API.Clear()
+    generation = generation + 1
+    local old = current
+    current = nil
+    if old then
+        for _, connection in ipairs(old.Connections) do connection:Disconnect() end
+        for _, tween in ipairs(old.Tweens) do tween:Cancel() end
+        old.Root:Destroy()
+    end
+end
+
+function API.Show(item, recipient, duration, options)
+    API.Clear()
+    local ticket = generation
+    local stack = getStack()
+    if not stack or ticket ~= generation then return nil end
+
+    item = tostring(item or CONFIG.Item):gsub("[\r\n\t]", " ")
+    recipient = tostring(recipient or CONFIG.Recipient):gsub("[\r\n\t]", " ")
+    duration = math.max(0, tonumber(duration) or CONFIG.Duration)
+    local stored = options and options.Inventory == true
+    local showSuccess = CONFIG.ShowSuccess and not stored
+    local plain = stored and "Successfully stored fruit into inventory!" or ("Sending gift <" .. item .. "> to " .. recipient .. "...")
+    local rgb = CONFIG.ItemColor
+
+    -- Keep the two lines together as one entry in the native notification stack.
+    local row = Instance.new("Frame")
+    row.Name = stored and "DiplexStoredNotification" or "DiplexGiftNotification"
+    row:SetAttribute("DiplexBFScannerOwned", true)
+    row.BackgroundTransparency = 1
+    row.BorderSizePixel = 0
+    row.Active = false
+    row.AnchorPoint = Vector2.new(0.5, 0)
+    row.Position = UDim2.fromScale(0.5, 0)
+    row.Size = UDim2.new(1, 0, 0, 108)
+
+    local label = Instance.new("TextLabel")
+    label.Name = stored and "StoredSuccess" or "Sending"
+    label:SetAttribute("DiplexNotification", true)
+    label.BackgroundTransparency = 1
+    label.BorderSizePixel = 0
+    label.Active = false
+    label.Selectable = false
+    label.AutoLocalize = false
+    label.AutomaticSize = Enum.AutomaticSize.None
+    label.AnchorPoint = Vector2.new(0, 0)
+    label.Position = UDim2.fromOffset(0, 0)
+    label.Size = UDim2.new(1, 0, 0, 52)
+    label.Font = Enum.Font.GothamBold
+    local nativeFont = CONFIG.UseGameFont and findGameFont(stack)
+    if nativeFont then label.FontFace = nativeFont end
+    label.TextColor3 = stored and CONFIG.SuccessColor or CONFIG.TextColor
+    label.TextTransparency = 1
+    label.TextStrokeTransparency = 1
+    label.TextSize = CONFIG.PCTextSize
+    label.TextScaled = false
+    label.TextWrapped = false
+    label.TextTruncate = Enum.TextTruncate.None
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.TextYAlignment = Enum.TextYAlignment.Center
+    label.RichText = not stored
+    label.Text = stored and plain or string.format('Sending gift <font color="rgb(%d,%d,%d)">&lt;%s&gt;</font> to %s...',
+        math.floor(rgb.R * 255 + 0.5), math.floor(rgb.G * 255 + 0.5),
+        math.floor(rgb.B * 255 + 0.5), escape(item), escape(recipient))
+
+    -- Join the game's existing layout; do not move or replace its stack.
+    local firstOrder = 0
+    local zIndex = stack.ZIndex + 1
+    for _, child in ipairs(stack:GetChildren()) do
+        if child:IsA("GuiObject") then
+            firstOrder = math.min(firstOrder, child.LayoutOrder)
+            zIndex = math.max(zIndex, child.ZIndex)
+        end
+    end
+    row.LayoutOrder = firstOrder - 1
+    row.ZIndex = zIndex
+    label.ZIndex = zIndex
+
+    local outline = Instance.new("UIStroke")
+    outline.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+    outline.LineJoinMode = Enum.LineJoinMode.Round
+    outline.Color = CONFIG.OutlineColor
+    outline.Thickness = CONFIG.OutlineThickness
+    outline.Transparency = 1
+    outline.Parent = label
+
+    local success = label:Clone()
+    success.Name = "GiftSuccess"
+    success.RichText = false
+    success.Text = CONFIG.SuccessText
+    success.TextColor3 = CONFIG.SuccessColor
+    success.Visible = false
+    success.Position = UDim2.fromOffset(0, 56)
+    local successOutline = success:FindFirstChildOfClass("UIStroke")
+
+    local entry = { Root = row, Connections = {}, Tweens = {} }
+    current = entry
+    label.Parent = row
+    success.Parent = row
+    row.Parent = stack
+    table.insert(entry.Connections, row.AncestryChanged:Connect(function()
+        if current == entry and not row:IsDescendantOf(player) then API.Clear() end
+    end))
+
+    -- Measure unwrapped text once, including a native custom font when present.
+    local params = Instance.new("GetTextBoundsParams")
+    params.Font = label.FontFace
+    params.Size = 100
+    params.Text = plain
+    params.Width = 100000
+    local measured, bounds, successBounds = pcall(function()
+        local sendingBounds = TextService:GetTextBoundsAsync(params)
+        params.Text = CONFIG.SuccessText
+        return sendingBounds, TextService:GetTextBoundsAsync(params)
+    end)
+    params:Destroy()
+    if current ~= entry then return nil end
+    if not measured then
+        -- Keep the measurement and displayed font consistent if font loading fails.
+        label.Font = Enum.Font.GothamBold
+        success.Font = label.Font
+        bounds = TextService:GetTextSize(plain, 100, label.Font, Vector2.new(100000, 100000))
+        successBounds = TextService:GetTextSize(CONFIG.SuccessText, 100, label.Font, Vector2.new(100000, 100000))
+    end
+
+    local function resize()
+        if current ~= entry or not label.Parent then return end
+        local scale = inheritedScale(label)
+        local camera = workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+        local width = math.min(row.AbsoluteSize.X, viewport.X - 16) / scale
+        if width <= 1 then return end
+        local preferred = isMobile() and CONFIG.MobileTextSize or CONFIG.PCTextSize
+        local widest = math.max(bounds.X, showSuccess and successBounds.X or 0, 1)
+        local tallest = math.max(bounds.Y, showSuccess and successBounds.Y or 0)
+        local fitted = math.min(preferred, math.max(1, width - 12) * 100 / widest)
+        label.TextSize = math.max(1, math.floor(fitted))
+        success.TextSize = label.TextSize
+        local height = math.ceil(math.max(label.TextSize * 1.25, tallest * label.TextSize / 100) + 8)
+        label.Size = UDim2.new(1, 0, 0, height)
+        success.Size = label.Size
+        local gap = math.max(0, CONFIG.LineGap) * label.TextSize / CONFIG.PCTextSize
+        success.Position = UDim2.fromOffset(0, height + gap)
+        row.Size = UDim2.new(1, 0, 0, success.Visible and (height * 2 + gap) or height)
+        outline.Thickness = math.max(1, CONFIG.OutlineThickness * label.TextSize / CONFIG.PCTextSize)
+        successOutline.Thickness = outline.Thickness
+    end
+
+    table.insert(entry.Connections, row:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize))
+    table.insert(entry.Connections, Input:GetPropertyChangedSignal("TouchEnabled"):Connect(resize))
+    local preferredSignalOK, preferredSignal = pcall(function()
+        return Input:GetPropertyChangedSignal("PreferredInput")
+    end)
+    if preferredSignalOK then table.insert(entry.Connections, preferredSignal:Connect(resize)) end
+    -- The row's AbsoluteSize changes with the stack on window resize/rotation.
+    RunService.RenderStepped:Wait()
+    if current ~= entry then return nil end
+    resize()
+
+    local function fade(textAlpha, outlineAlpha)
+        local info = TweenInfo.new(CONFIG.FadeTime, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        for _, tween in ipairs(entry.Tweens) do tween:Cancel() end
+        entry.Tweens = {
+            TweenService:Create(label, info, { TextTransparency = textAlpha }),
+            TweenService:Create(outline, info, { Transparency = outlineAlpha }),
+        }
+        if success.Visible then
+            table.insert(entry.Tweens, TweenService:Create(success, info, { TextTransparency = textAlpha }))
+            table.insert(entry.Tweens, TweenService:Create(successOutline, info, { Transparency = outlineAlpha }))
+        end
+        for _, tween in ipairs(entry.Tweens) do tween:Play() end
+    end
+
+    fade(0, 0.12)
+    if showSuccess then
+        task.delay(math.max(0, tonumber(CONFIG.SuccessDelay) or 3), function()
+            if current ~= entry or entry.Closing then return end
+            success.Visible = true
+            resize()
+            fade(0, 0.12)
+        end)
+    end
+    if duration > 0 then
+        task.delay(duration, function()
+            if current ~= entry then return end
+            entry.Closing = true
+            fade(1, 1)
+            task.delay(CONFIG.FadeTime, function()
+                if current == entry then API.Clear() end
+            end)
+        end)
+    end
+    return row
+end
+
+function API.ShowStored(duration)
+    return API.Show(nil, nil, duration, {Inventory=true})
+end
+
+-- Show the sending message now; success appears after CONFIG.SuccessDelay.
+if CONFIG.ShowOnExecute then API.Show(CONFIG.Item, CONFIG.Recipient, CONFIG.Duration) end
+
+return API
+end)()
+
+local nativeTemplates,nativeOverlay,loadingAssets
+local function inert(root)
+    if root:IsA("LuaSourceContainer") then root:Destroy(); error("Expected a UI asset") end
+    for _,object in ipairs(root:GetDescendants()) do if object:IsA("LuaSourceContainer") then object:Destroy() end end
+end
+local function loadPurchaseAssets()
+    if nativeTemplates and nativeTemplates.Parent and nativeOverlay and nativeOverlay.Parent then return true end
+    if loadingAssets then return false,"Purchase assets are already loading" end
+    loadingAssets=true
+    local loaded={}
+    local ok,err=pcall(function()
+        for _,asset in ipairs({CONFIG.PromptAssetId,CONFIG.OverlayAssetId}) do
+            local objects=game:GetObjects(asset)
+            assert(objects and objects[1],"Asset returned no objects")
+            for _,object in ipairs(objects) do inert(object) end
+            loaded[#loaded+1]=objects[1]
+            for i=2,#objects do objects[i]:Destroy() end
+        end
+        assert(alive,"Hub closed")
+        assert(loaded[1]:FindFirstChild("ProductPurchaseModal") and loaded[1]:FindFirstChild("ProductPurchasePrompt")
+            and loaded[1]:FindFirstChild("SheetContainer"),"The purchase template layout has changed")
+        nativeTemplates=own(loaded[1]); nativeTemplates.Name="DiplexBF_PurchaseTemplates"
+        if nativeTemplates:IsA("ScreenGui") then nativeTemplates.Enabled=false end
+        nativeTemplates.Parent=PlayerGui
+        nativeOverlay=own(loaded[2]); nativeOverlay.Name="DiplexBF_PurchaseFoundation"
+        if nativeOverlay:IsA("ScreenGui") then
+            nativeOverlay.Enabled=true; nativeOverlay.DisplayOrder=1006; nativeOverlay.ResetOnSpawn=false
+        end
+        local source=nativeTemplates:FindFirstChild("FoundationStyleSheet")
+        local link=nativeOverlay:FindFirstChild("FoundationStyleLink")
+        if source and not nativeOverlay:FindFirstChild("FoundationStyleSheet") then
+            local copy=source:Clone(); copy.Parent=nativeOverlay
+            if link then pcall(function() link.StyleSheet=copy end) end
+        end
+        nativeOverlay.Parent=PlayerGui
+    end)
+    loadingAssets=false
+    if not ok then
+        for _,object in ipairs(loaded) do object:Destroy() end
+        nativeTemplates=nil; nativeOverlay=nil
+        return false,tostring(err)
+    end
+    return true
+end
+local function setTitle(modal,text)
+    local header=modal:FindFirstChild("ModalHeader",true)
+    if not header then return end
+    local right=header:FindFirstChild("RightSide")
+    for _,object in ipairs(header:GetDescendants()) do
+        if object:IsA("TextLabel") and not (right and object:IsDescendantOf(right)) then
+            local old=object.Text:lower()
+            if old:find("item",1,true) or old:find("buy",1,true) or old:find("purchase",1,true) then
+                object.RichText=false; object.Text=text; return
+            end
+        end
+    end
+end
+
+-- Processing belongs to the game's Send a Gift panel, not the Roblox Buy label.
+-- The report did not capture this path. Resolve the actual live label, including
+-- hidden descendants, and cache its relative path for subsequent purchases.
+nativeProcessing=(function()
+    local controller={Current=nil}
+    local paths=setmetatable({}, {__mode="k"})
+    local function relativePath(panel, object)
+        local parts={}
+        while object and object~=panel do
+            table.insert(parts,1,object.Name)
+            object=object.Parent
+        end
+        return object==panel and parts or nil
+    end
+    local function nativeLabel(panel)
+        local cached=paths[panel]
+        local object=cached and path(panel,table.unpack(cached))
+        if object and object:IsA("TextLabel") then return object end
+        for _,candidate in ipairs(panel:GetDescendants()) do
+            if candidate:IsA("TextLabel") and not candidate:GetAttribute("DiplexBFScannerOwned") then
+                local text=textOf(candidate):lower()
+                local name=candidate.Name:lower():gsub("[%s_%-]", "")
+                if text:match("^processing%s+purchase") or name=="processingpurchase" then
+                    paths[panel]=relativePath(panel,candidate)
+                    return candidate
+                end
+            end
+        end
+    end
+    local function change(state,object,property,value)
+        state.Saved[#state.Saved+1]={Object=object,Property=property,Value=object[property],Applied=value}
+        object[property]=value
+    end
+    function controller:Stop()
+        local state=self.Current
+        if not state then return end
+        self.Current=nil; state.Dead=true
+        unbind(state.Connections)
+        -- Restore only values still owned by this animation; a game controller
+        -- may already have changed a label/visibility for a newer selection.
+        for i=#state.Saved,1,-1 do
+            local entry=state.Saved[i]
+            pcall(function()
+                if entry.Object[entry.Property]==entry.Applied then entry.Object[entry.Property]=entry.Value end
+            end)
+        end
+        if state.NativeLabel then
+            pcall(function()
+                if state.NativeLabel.Text==state.LastText then state.NativeLabel.Text=state.OriginalText end
+            end)
+        end
+        if state.Root then state.Root:Destroy() end
+    end
+    function controller:Begin(panel,data,valid)
+        self:Stop()
+        if not panel or not panel:IsA("GuiObject") or not effectiveVisible(panel) then return false end
+        local state={Panel=panel,Data=data,Connections={},Saved={},Dead=false}
+        self.Current=state
+        local ok,err=pcall(function()
+            local text=nativeLabel(panel)
+            if text then
+                state.NativeLabel=text; state.OriginalText=text.Text
+                change(state,text,"TextTransparency",0)
+                local ancestor=text
+                while ancestor and ancestor~=panel do
+                    if ancestor:IsA("GuiObject") and not ancestor.Visible then change(state,ancestor,"Visible",true) end
+                    if ancestor:IsA("CanvasGroup") and ancestor.GroupTransparency~=0 then change(state,ancestor,"GroupTransparency",0) end
+                    ancestor=ancestor.Parent
+                end
+            else
+                -- Lazily created native labels may be absent. This fallback is
+                -- parented to the resolved gift panel and scales with that panel.
+                local z=panel.ZIndex+2
+                for _,child in ipairs(panel:GetDescendants()) do
+                    if child:IsA("GuiObject") then z=math.max(z,child.ZIndex+2) end
+                end
+                local root=create("Frame",{Name="DiplexNativeProcessing",BackgroundTransparency=1,
+                    BorderSizePixel=0,Size=UDim2.fromScale(1,1),ZIndex=z,Active=false},panel)
+                root:SetAttribute("DiplexBFScannerOwned",true); state.Root=root
+                -- Screenshot measurements relative to the Send a Gift panel.
+                create("Frame",{Name="ProcessingBody",BackgroundColor3=Color3.fromRGB(6,6,6),
+                    BorderSizePixel=0,Position=UDim2.fromScale(0.031,0.386),
+                    Size=UDim2.fromScale(0.938,0.378),ZIndex=z},root)
+                local icon=create("ImageLabel",{Name="ItemIcon",BackgroundColor3=Color3.fromRGB(6,6,6),
+                    BorderSizePixel=0,AnchorPoint=Vector2.new(0.5,0),Position=UDim2.fromScale(0.5,0.415),
+                    Size=UDim2.fromScale(0.246,0.172),ZIndex=z+1},root)
+                applyArt(icon,data.Art)
+                create("UIAspectRatioConstraint",{AspectRatio=1},icon)
+                create("UIStroke",{Color=Color3.fromRGB(90,62,156),Thickness=2},icon)
+                text=create("TextLabel",{Name="ProcessingPurchase",BackgroundTransparency=1,
+                    AnchorPoint=Vector2.new(0.5,0),Position=UDim2.fromScale(0.5,0.619),
+                    Size=UDim2.fromScale(0.88,0.048),Font=Enum.Font.SourceSans,
+                    TextColor3=Color3.fromRGB(245,245,245),TextStrokeTransparency=1,
+                    TextScaled=true,TextWrapped=false,TextXAlignment=Enum.TextXAlignment.Center,
+                    TextYAlignment=Enum.TextYAlignment.Center,ZIndex=z+1},root)
+                text:SetAttribute("DiplexBFScannerOwned",true)
+                create("UITextSizeConstraint",{MinTextSize=10,MaxTextSize=24},text)
+            end
+            state.Text=text
+            API.ProcessingPaths={Panel=panel:GetFullName(),Text=text:GetFullName(),UsesNativeLabel=state.NativeLabel~=nil}
+            local dots=1
+            local function draw()
+                state.LastText="Processing Purchase"..string.rep(".",dots)
+                text.Text=state.LastText
+            end
+            draw()
+            local elapsed=0
+            bind(Run.Heartbeat,function(dt)
+                if state.Dead or self.Current~=state then return end
+                elapsed=elapsed+dt
+                if elapsed<CONFIG.ProcessingDotInterval then return end
+                elapsed=elapsed%CONFIG.ProcessingDotInterval
+                local validOK,value=true,true
+                if valid then validOK,value=pcall(valid) end
+                if not alive or not settings.Integration or not effectiveVisible(panel)
+                    or not text:IsDescendantOf(panel) or not validOK or not value then
+                    closeModal()
+                    return
+                end
+                dots=dots%3+1; draw()
+            end,state.Connections)
+            bind(panel.Destroying,function() if self.Current==state then closeModal() end end,state.Connections)
+        end)
+        if not ok then
+            self:Stop()
+            warn("[Diplex] Processing display:",err)
+            return false
+        end
+        return true
+    end
+    return controller
+end)()
+
+local showSuccess,completePurchase,nativePurchase,fallbackPurchase
+local function purchasePriceText(data)
+    local text=money(data.Total)
+    if data.Savings>0 then text=text..'  <font color="#797D85"><s>'..money(data.Subtotal)..'</s></font>' end
+    return text
+end
+local function completedText(data)
+    return 'You have successfully bought "'..data.Name..'".'
+end
+local function startNotification(data)
+    if not settings.Notifications or (not data.IsGift and not data.IsInventory) then return end
+    task.spawn(function()
+        if not alive then return end
+        local ok,err=pcall(function()
+            if data.IsInventory then notificationAPI.ShowStored(6.5)
+            else notificationAPI.Show(data.Name,data.Recipient.Name,6.5) end
+        end)
+        if not ok then warn("[Diplex] Notification:",err) end
+    end)
+end
+completePurchase=function(s,data)
+    if not alive or s.Dead or s.Committed or currentModal~=s then return end
+    if settings.Balance<data.Prices.Total then
+        setStatus("Not enough balance. Change the amount in Diplex Hub.")
+        return
+    end
+    s.Committed=true
+    if s.Action then s.Action.Active=false; s.Action.Selectable=false end
+    -- Reverse the opening fade/slide, then replay it on the completed card.
+    if s.Container and s.Container:IsA("CanvasGroup") then
+        animate(s.Container,{GroupTransparency=1,Position=UDim2.new(0.5,0,0.5,CONFIG.PurchaseSlideOffset)},CONFIG.PurchaseFadeOut)
+    end
+    if s.Backdrop and s.Backdrop:IsA("GuiObject") then
+        animate(s.Backdrop,{BackgroundTransparency=1},CONFIG.PurchaseFadeOut)
+    end
+    task.delay(settings.ReducedMotion and 0 or CONFIG.PurchaseFadeOut,function()
+        if not alive or s.Dead or currentModal~=s then return end
+        closeModal(true)
+        local ticket=purchaseTicket
+        pendingPurchase={Ticket=ticket,Key=data.Key,Phase="Processing"}
+        local processing=nativeProcessing.Current
+        local duration=(processing and processing.Data==data) and CONFIG.PurchaseProcessingTime or 0
+        task.delay(duration,function()
+            if not alive or ticket~=purchaseTicket then return end
+            if not settings.Integration then cancelPendingPurchase(); return end
+            if data.StillValid then
+                local ok,valid=pcall(data.StillValid)
+                if not ok or not valid then cancelPendingPurchase(); return end
+            end
+            if settings.Balance<data.Prices.Total then
+                cancelPendingPurchase(); setStatus("Not enough balance. Change the amount in Diplex Hub."); return
+            end
+            pendingPurchase=nil; nativeProcessing:Stop()
+            settings.Balance=settings.Balance-data.Prices.Total
+            ui.Balance.Text=tostring(settings.Balance); saveSettings()
+            startNotification(data)
+            showSuccess(data)
+        end)
+    end)
+end
+local function nativeScene(templateName,data,isSuccess)
+    local root=nativeTemplates[templateName]:Clone()
+    local original=root:FindFirstChild("SheetContainer")
+    local container=nativeTemplates.SheetContainer:Clone()
+    local s={Root=root,Connections={},Cleanups={},Others={},Container=container,Dead=false}
+    local ok,err=pcall(function()
+        assert(original,"Missing SheetContainer")
+        local content=path(original,"Sheet","Content")
+        local action=isSuccess and path(content,"Actions","1") or path(content,"Actions","1","BuyButton")
+        local close=path(content,"Header","Content","CloseAffordance")
+        assert(action and action:IsA("GuiButton") and close and close:IsA("GuiButton"),"Purchase controls unavailable")
+        s.Action=action
+        s.ActionText=action:FindFirstChild("Text")
+        if not s.ActionText or not s.ActionText:IsA("TextLabel") then s.ActionText=action:IsA("TextButton") and action or nil end
+        if s.ActionText then
+            s.ActionText.Text=isSuccess and "OK" or "Buy"
+            s.ActionText.TextTransparency=0; s.ActionText.TextScaled=false; s.ActionText.TextSize=18
+        end
+        action.BackgroundTransparency=0; action.BackgroundColor3=Color3.fromRGB(51,95,255)
+        action.AutoButtonColor=false
+        if isSuccess then
+            local message=path(content,"Content","ScrollingFrame","ScrollingFrame","Body","Message")
+            assert(message and message:IsA("TextLabel"),"Success message unavailable")
+            message.RichText=false
+            message.Text=completedText(data)
+            setTitle(root,"Purchase completed")
+        else
+            local details=path(content,"Content","ScrollingFrame","ScrollingFrame","SheetContentContainer","ProductDetailsContainer","ProductDetails")
+            assert(details,"Product details missing")
+            local name=path(details,"ItemDetailsFrame","ItemName")
+            local cost=path(details,"ItemDetailsFrame","ItemDetails","ItemCost")
+            assert(name and cost,"Product text missing")
+            name.RichText=false; name.Text=data.Name
+            cost.RichText=true; cost.Text=purchasePriceText(data.Prices)
+            cost.AutomaticSize=Enum.AutomaticSize.X; cost.TextWrapped=false
+            cost.TextScaled=false; cost.TextTruncate=Enum.TextTruncate.None
+            s.Details=details; s.Cost=cost
+            applyArt(details:FindFirstChild("ItemIcon"),data.Art)
+            local balance=path(content,"Header","Content","SubContent","ModalHeader","RightSide","RobuxPrice")
+            if balance then balance.RichText=false; balance.Text=money(settings.Balance) end
+            setTitle(root,"Buy item")
+        end
+        for _,child in ipairs(container:GetChildren()) do child:Destroy() end
+        for _,child in ipairs(original:GetChildren()) do child.Parent=container end
+        original:Destroy()
+        container.Name="SheetContainer"; container.Parent=root
+        container.AnchorPoint=Vector2.new(0.5,0.5); container.Position=UDim2.new(0.5,0,0.5,CONFIG.PurchaseSlideOffset)
+        if container:IsA("CanvasGroup") then container.GroupTransparency=1 end
+        local sheet=container:FindFirstChild("Sheet")
+        if sheet and sheet:IsA("GuiObject") then
+            sheet.BackgroundColor3=Color3.fromRGB(27,29,33); sheet.BackgroundTransparency=0
+            local corner=sheet:FindFirstChildOfClass("UICorner")
+            if corner then corner.CornerRadius=UDim.new(0,20) end
+        end
+        local backdrop=root:FindFirstChild("Backdrop")
+        if backdrop and backdrop:IsA("GuiObject") then
+            s.Backdrop=backdrop; backdrop.BackgroundTransparency=1
+        end
+        currentModal=s; root.Parent=nativeOverlay
+        controlFeedback(close,"close",s.Connections)
+        controlFeedback(action,"buy",s.Connections)
+        bind(close.Activated,closeModal,s.Connections)
+        if backdrop and backdrop:IsA("GuiButton") then bind(backdrop.Activated,closeModal,s.Connections) end
+        bind(action.Activated,function()
+            if isSuccess then closeModal() else completePurchase(s,data) end
+        end,s.Connections)
+        task.spawn(function()
+            -- Let Foundation settle before measuring the shared canvas.
+            for _=1,3 do Run.RenderStepped:Wait(); if s.Dead or not alive then return end end
+            if s.Details then pcall(spacePurchaseItemText,s.Details,action) end
+            local plus
+            if not isSuccess and data.ShowPlus and sheet then
+                local mounted,result=pcall(mountNativePurchasePlus,sheet,action,{container},data.Prices)
+                if mounted then
+                    plus=result; plus:Update(data.Prices,true)
+                    s.Cleanups[#s.Cleanups+1]=function() plus:Destroy() end
+                else setStatus("The purchase opened; Plus could not attach to this asset layout.") end
+            end
+            if not plus and sheet then
+                local size=sheet.AbsoluteSize
+                if size.X>0 and size.Y>0 then
+                    local view=Viewport.AbsoluteSize
+                    local fit=create("UIScale",{Name="DiplexViewportFit",Scale=1},container)
+                    local function resize()
+                        if s.Dead then return end
+                        local v=Viewport.AbsoluteSize
+                        fit.Scale=math.max(0.1,math.min(1,(v.X-28)/size.X,(v.Y-68)/size.Y))
+                    end
+                    bind(Viewport:GetPropertyChangedSignal("AbsoluteSize"),resize,s.Connections); resize()
+                end
+            end
+            if s.Dead then return end
+            local goals={Position=UDim2.fromScale(0.5,0.5)}
+            if container:IsA("CanvasGroup") then goals.GroupTransparency=0 end
+            if s.Backdrop then animate(s.Backdrop,{BackgroundTransparency=0.25},CONFIG.PurchaseFadeIn) end
+            animate(container,goals,CONFIG.PurchaseFadeIn)
+        end)
+    end)
+    if not ok then
+        s.Dead=true; unbind(s.Connections)
+        for _,clean in ipairs(s.Cleanups) do pcall(clean) end
+        for _,v in ipairs(s.Others) do v:Destroy() end
+        root:Destroy(); container:Destroy()
+        if currentModal==s then currentModal=nil end
+        return false,err
+    end
+    return true
+end
+nativePurchase=function(data) return nativeScene("ProductPurchaseModal",data,false) end
+fallbackPurchase=function(data)
+    local s=scene(500,236,"Buy item")
+    s.Card.BackgroundColor3=Color3.fromRGB(27,29,33); s.Container=s.Card
+    local thumb=image(s.Card,"ProductIcon",22,66,82,82); applyArt(thumb,data.Art)
+    local name=label(s.Card,"ItemName",data.Name,120,65,358,28,20,C.Text)
+    name.TextTruncate=Enum.TextTruncate.AtEnd
+    local cost=label(s.Card,"Cost",purchasePriceText(data.Prices),120,104,348,28,18,C.Text)
+    cost.RichText=true; cost.TextScaled=true
+    create("UITextSizeConstraint",{MinTextSize=12,MaxTextSize=18},cost)
+    s.Title.Size=UDim2.fromOffset(220,28)
+    local balance=label(s.Card,"Balance",money(settings.Balance),256,14,182,28,14,C.Text)
+    balance.TextXAlignment=Enum.TextXAlignment.Right; balance.TextScaled=true
+    create("UITextSizeConstraint",{MinTextSize=10,MaxTextSize=14},balance)
+    local action=button(s.Card,"BuyButton","Buy",22,166,456,42,function() completePurchase(s,data) end,s.Connections,true)
+    controlFeedback(action,"buy",s.Connections); s.ActionText=action; s.Action=action
+    if data.ShowPlus then
+        local slot=create("Frame",{Name="PlusSlot",Position=UDim2.fromOffset(22,166),Size=UDim2.fromOffset(524,44),
+            BackgroundTransparency=1,BorderSizePixel=0},s.Card)
+        local ratio=456/524
+        create("UIScale",{Scale=ratio},slot)
+        local banner=createPurchasePlusBanner(slot,{Subtotal=data.Prices.Subtotal,DiscountPercent=data.Prices.Percent,
+            FinalPrice=data.Prices.Total,HoverExpands=false})
+        local function layout(height)
+            if s.Dead then return end
+            action.Position=UDim2.fromOffset(22,166+height*ratio+16)
+            s.Height=action.Position.Y.Offset+66
+            slot.Size=UDim2.fromOffset(524,height); s.Fit()
+        end
+        bind(banner.HeightChanged,layout,s.Connections)
+        s.Cleanups[#s.Cleanups+1]=function() banner:Destroy() end
+        layout(44)
+    end
+end
+showSuccess=function(data)
+    if nativeTemplates then
+        local ok,success=pcall(nativeScene,"ProductPurchasePrompt",data,true)
+        if ok and success then return end
+    end
+    local s=scene(470,260,"Purchase completed")
+    local check=label(s.Card,"Check","✓",0,62,470,44,35,C.Green); check.TextXAlignment=Enum.TextXAlignment.Center
+    local message=label(s.Card,"Message",completedText(data),20,115,430,60,14,C.Text)
+    message.TextWrapped=true; message.TextXAlignment=Enum.TextXAlignment.Center
+    local done=button(s.Card,"Confirm","OK",22,186,426,36,closeModal,s.Connections,true)
+    controlFeedback(done,"buy",s.Connections)
+end
+-- Assets warm up in parallel. A slow/unavailable asset uses the built-in card
+-- at the deadline rather than extending the one-second pause with a loading UI.
+openPurchase=function(item,target,observedPrice,isGift,stillValid,isInventory,giftPanel)
+    if not alive or not settings.Integration or currentModal or pendingPurchase then return end
+    item=item or selected
+    if not item then setStatus("Select an item in the game shop."); return end
+    local dataPrices=priceData(item,observedPrice)
+    if not dataPrices then setStatus("Price not loaded. Reopen the item's card or gift screen."); return end
+    target=target or {Name=Player.Name,UserId=Player.UserId}
+    selectItem(item)
+    purchaseTicket=purchaseTicket+1
+    local ticket=purchaseTicket
+    local art=item.Art and table.clone(item.Art) or nil
+    local data={Key=item.Key,Name=item.Name,Art=art,Recipient=table.clone(target),Prices=dataPrices,ShowPlus=settings.Plus,IsGift=isGift==true,IsInventory=isInventory==true and item.Category=="Fruits",StillValid=stillValid}
+    if giftPanel then
+        nativeProcessing:Begin(giftPanel,data,function()
+            if not selected or selected.Key~=item.Key then return false end
+            return not stillValid or stillValid()
+        end)
+    end
+    pendingPurchase={Ticket=ticket,Key=item.Key}
+    task.spawn(loadPurchaseAssets)
+    task.delay(CONFIG.PurchaseDelay,function()
+        if not alive or ticket~=purchaseTicket then return end
+        pendingPurchase=nil
+        if not settings.Integration or currentModal or not selected or selected.Key~=item.Key then cancelPendingPurchase(); return end
+        if stillValid then
+            local valid,value=pcall(stillValid)
+            if not valid or not value then cancelPendingPurchase(); return end
+        end
+        local shown=false
+        if nativeTemplates and nativeTemplates.Parent and nativeOverlay and nativeOverlay.Parent then
+            local nativeOK,result=pcall(nativePurchase,data)
+            shown=nativeOK and result==true
+        end
+        if not shown then
+            local fallbackOK,err=pcall(fallbackPurchase,data)
+            if not fallbackOK then closeModal(); setStatus("Could not open purchase: "..tostring(err):sub(1,110)) end
+        end
+    end)
+end
+task.spawn(loadPurchaseAssets)
+
+-- Native controls are replaced by inert visual copies, using the SAB technique.
+-- Originals are retained invisibly so controllers can keep updating their state.
+-- Turning integration off restores originals and removes every copy/connection.
+local buttonBindings=setmetatable({}, {__mode="k"})
+local observers=setmetatable({}, {__mode="k"})
+local giftState={Item=nil,Recipient=nil,Panel=nil,OpenedAt=0,Ticket=0,Inventory=false}
+local giftContexts={}
+local integrating=false
+local installQueued=false
+local function ours(object)
+    while object and object~=PlayerGui do
+        if object:GetAttribute("DiplexIntegratedCopy") or object:GetAttribute("DiplexBFScannerOwned") then return true end
+        object=object.Parent
+    end
+    return false
+end
+local function caption(object)
+    local texts={}
+    local seen={}
+    if object:IsA("TextButton") or object:IsA("TextLabel") then local text=textOf(object); texts[#texts+1]=text; seen[text]=true end
+    for _,v in ipairs(object:GetDescendants()) do
+        if not ours(v) and (v:IsA("TextLabel") or v:IsA("TextButton")) then
+            local text=textOf(v)
+            if text~="" and not seen[text] then texts[#texts+1]=text; seen[text]=true end
+        end
+    end
+    return table.concat(texts," ")
+end
+local function buttonPrice(object)
+    local n=robuxPrice(object)
+    if n~=nil then return n end
+    for _,v in ipairs(object:GetDescendants()) do
+        if not ours(v) and (v:IsA("TextLabel") or v:IsA("TextButton")) then
+            n=robuxPrice(v); if n~=nil then return n end
+        end
+    end
+    return nil
+end
+local function role(object)
+    local text=caption(object):lower()
+    local name=object.Name:lower()
+    local all=name.." "..text
+    if all:find("cancel",1,true) or all:find("close",1,true) or all:find("exit",1,true)
+        or text=="back" or all:find("equip",1,true) then return "Other" end
+    if text=="server" or text=="global" or name=="server" or name=="global" then return "Tab" end
+    if all:find("inventory",1,true) then return "Inventory" end
+    if all:find("gift",1,true) then return "Gift" end
+    if all:find("buy",1,true) or all:find("purchase",1,true) or buttonPrice(object)~=nil then return "Buy" end
+    return "Other"
+end
+local function restoreBinding(original,entry)
+    buttonBindings[original]=nil
+    entry.Dead=true
+    unbind(entry.Connections)
+    unbind(entry.CopyConnections)
+    if entry.Copy then entry.Copy:Destroy() end
+    if original.Parent then
+        original.Visible=entry.WasVisible
+        original.Active=entry.WasActive
+        original.Selectable=entry.WasSelectable
+    end
+end
+local MIRROR={Position=true,Size=true,AnchorPoint=true,LayoutOrder=true,Rotation=true,
+    AutomaticSize=true,Text=true,TextColor3=true,TextTransparency=true,TextSize=true,FontFace=true,
+    Image=true,ImageRectOffset=true,ImageRectSize=true,ImageColor3=true,ImageTransparency=true,
+    BackgroundColor3=true,BackgroundTransparency=true,Color=true,Transparency=true,Offset=true,
+    Padding=true,Scale=true,Enabled=true}
+-- Resolve the actual Equip control under the captured fruit-shop root. The scan
+-- had collapsed cards, so the generated action subtree is discovered by its live
+-- text and copied whole: font, outline, constraints, and all relative UI paths.
+local nativeEquipTemplate,nativeEquipSource
+local nativeEquipRevision=0
+local function cloneVisual(source)
+    local archivable=source.Archivable; source.Archivable=true
+    local ok,copy=pcall(function() return source:Clone() end)
+    source.Archivable=archivable
+    if not ok or not copy then return nil end
+    for _,object in ipairs(copy:GetDescendants()) do
+        if object:IsA("LuaSourceContainer") then object:Destroy() end
+    end
+    return copy
+end
+local function captureNativeEquip(root)
+    if nativeEquipSource and nativeEquipSource:IsDescendantOf(root) and caption(nativeEquipSource):lower()=="equip" then return false end
+    for _,holder in ipairs(root:GetChildren()) do
+        local card=holder:FindFirstChild("CardButton")
+        if card then
+            for _,object in ipairs(holder:GetDescendants()) do
+                if object~=card and object:IsA("GuiButton") and not ours(object) and caption(object):lower()=="equip" then
+                    local template=cloneVisual(object)
+                    if template then
+                        if nativeEquipTemplate then nativeEquipTemplate:Destroy() end
+                        nativeEquipTemplate=own(template); nativeEquipSource=object
+                        nativeEquipRevision=nativeEquipRevision+1
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+local function equipText(object)
+    if (object:IsA("TextLabel") or object:IsA("TextButton")) and textOf(object):lower()=="equip" then return object end
+    for _,child in ipairs(object:GetDescendants()) do
+        if (child:IsA("TextLabel") or child:IsA("TextButton")) and textOf(child):lower()=="equip" then return child end
+    end
+end
+local function nativeCaption(entry)
+    -- Until a genuine Equip is loaded, use the same card's Gift caption, which
+    -- carries the game's bold outlined action-text style and text constraints.
+    local holder=entry.FruitHolder
+    if holder then
+        for _,object in ipairs(holder:GetDescendants()) do
+            if not ours(object) and (object:IsA("TextLabel") or object:IsA("TextButton")) and textOf(object):lower()=="gift" then
+                local button=object
+                while button and button~=holder and not button:IsA("GuiButton") do button=button.Parent end
+                if button and button~=holder then
+                    -- Captured action-text pattern: TextContainer.LabelContainer.
+                    -- OverLabel owns the white UnderLabel; copy the outer layer.
+                    local outer=path(button,"TextContainer","LabelContainer","OverLabel")
+                    if not outer or textOf(outer):lower()~="gift" then
+                        outer=object
+                        while outer.Parent and outer.Parent:IsA("TextLabel") and textOf(outer.Parent):lower()=="gift" do outer=outer.Parent end
+                    end
+                    return outer,button
+                end
+            end
+        end
+    end
+    local original=entry.Original
+    for _,object in ipairs(original:GetDescendants()) do
+        if object:IsA("TextLabel") and textOf(object)~="" then return object,original end
+    end
+    if original:IsA("TextButton") then return original,original end
+end
+local function copyCaption(source)
+    if source:IsA("TextLabel") then return cloneVisual(source) end
+    local text=create("TextLabel",{BackgroundTransparency=1,BorderSizePixel=0})
+    for _,property in ipairs({"FontFace","TextColor3","TextTransparency","TextStrokeColor3","TextStrokeTransparency",
+        "TextSize","TextScaled","TextWrapped","RichText","LineHeight","TextTruncate","TextXAlignment","TextYAlignment"}) do
+        pcall(function() text[property]=source[property] end)
+    end
+    for _,child in ipairs(source:GetChildren()) do
+        if child:IsA("UIStroke") or child:IsA("UITextSizeConstraint") or child:IsA("UIGradient") then
+            local copy=cloneVisual(child); if copy then copy.Parent=text end
+        end
+    end
+    return text
+end
+local function equipWording(raw,rich)
+    if not rich then return "Equip" end
+    local result,cursor,inserted={},1,false
+    while cursor<=#raw do
+        if raw:sub(cursor,cursor)=="<" then
+            local stop=raw:find(">",cursor,true)
+            if not stop then break end
+            result[#result+1]=raw:sub(cursor,stop); cursor=stop+1
+        else
+            local stop=raw:find("<",cursor,true) or (#raw+1)
+            local segment=raw:sub(cursor,stop-1)
+            if segment:find("%S") then
+                result[#result+1]=inserted and "" or "Equip"; inserted=true
+            else result[#result+1]=segment end
+            cursor=stop
+        end
+    end
+    if not inserted then result[#result+1]="Equip" end
+    return table.concat(result)
+end
+local function paintEquip(entry)
+    local copy=entry.Copy
+    if not copy then return end
+    if entry.NativeEquip then entry.EquipCaption=equipText(copy); return end
+    local source,sourceButton=nativeCaption(entry)
+    if source and (entry.CaptionSource~=source or not entry.EquipCaption) then
+        if entry.EquipCaption then entry.EquipCaption:Destroy() end
+        entry.EquipCaption=copyCaption(source); entry.CaptionSource=source
+        local text=entry.EquipCaption
+        if text then
+            text.Name="EquipCaption"; text.Visible=true
+            local wording=textOf(source)
+            text.Text=equipWording(source.Text,source.RichText)
+            for _,layer in ipairs(text:GetDescendants()) do
+                if (layer:IsA("TextLabel") or layer:IsA("TextButton")) and textOf(layer)==wording then
+                    layer.Text=equipWording(layer.Text,layer.RichText)
+                end
+            end
+            -- Source OverLabel uses AutomaticSize.X inside a label container.
+            -- Preserve its vertical metrics, and center the full layered caption.
+            text.AutomaticSize=Enum.AutomaticSize.None
+            text.BackgroundTransparency=1; text.Active=false
+            text.Position=UDim2.fromScale(0.5,0.5); text.AnchorPoint=Vector2.new(0.5,0.5)
+            text.TextXAlignment=Enum.TextXAlignment.Center; text.TextYAlignment=Enum.TextYAlignment.Center
+            text.ZIndex=(copy.ZIndex or 1)+10; text.Parent=copy
+        end
+    end
+    if entry.EquipCaption and source then
+        local height=sourceButton.AbsoluteSize.Y
+        local ratio=height>0 and math.clamp(source.AbsoluteSize.Y/height,0.1,1) or 1
+        entry.EquipCaption.Size=UDim2.fromScale(0.9,ratio)
+        if height>0 then
+            local center=(source.AbsolutePosition.Y-sourceButton.AbsolutePosition.Y+source.AbsoluteSize.Y*0.5)/height
+            entry.EquipCaption.Position=UDim2.fromScale(0.5,center)
+        end
+    end
+    for sourceObject,target in pairs(entry.Mirrors or {}) do
+        if target.Parent then
+            if target:IsA("TextLabel") or target:IsA("TextButton") then
+                target.Text=""; target.TextTransparency=1; target.TextStrokeTransparency=1
+                if target~=copy then target.Visible=false end
+            end
+            local name=sourceObject.Name:lower()
+            if target:IsA("ImageLabel") or target:IsA("ImageButton") then
+                if name:find("robux",1,true) or name:find("currency",1,true) or name=="icon" then target.ImageTransparency=1 end
+            end
+        end
+    end
+end
+local function updateCopyPrice(entry)
+    if entry.Dead then return end
+    if entry.Equip then paintEquip(entry); return end
+    if not entry.Provider then return end
+    local ok,data=pcall(entry.Provider,entry.Original)
+    if not ok or not data then return end
+    local amount=string.format("%.0f",data.Total):reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+    for source,target in pairs(entry.Mirrors or {}) do
+        if source.Parent and target.Parent and (source:IsA("TextLabel") or source:IsA("TextButton")) then
+            local text=source.Text
+            if text:find(utf8.char(0xE002),1,true) then
+                target.Text=text:gsub("("..utf8.char(0xE002).."%s*)[%d,]+",function(prefix) return prefix..amount end)
+            end
+        end
+    end
+end
+local function replaceButton(original,callback,provider,equip,fruitHolder)
+    if not original.Parent or not original:IsA("GuiButton") or ours(original) then return end
+    local entry=buttonBindings[original]
+    if entry then
+        entry.Callback=callback; entry.Provider=provider; entry.FruitHolder=fruitHolder
+        local changed=entry.Equip~=(equip==true) or (equip==true and entry.EquipRevision~=nativeEquipRevision)
+        entry.Equip=equip==true
+        if changed and entry.Rebuild then entry.Rebuild() else updateCopyPrice(entry) end
+        return
+    end
+    entry={Original=original,Callback=callback,Provider=provider,Equip=equip==true,FruitHolder=fruitHolder,Mirrors={},Connections={},CopyConnections={},WasVisible=original.Visible,
+        WasActive=original.Active,WasSelectable=original.Selectable,Dead=false,Rebuilding=false}
+    buttonBindings[original]=entry
+    local rebuild
+    rebuild=function()
+        if entry.Dead or entry.Rebuilding or not original.Parent then return end
+        entry.Rebuilding=true
+        unbind(entry.CopyConnections)
+        entry.Mirrors={}; entry.EquipCaption=nil; entry.CaptionSource=nil
+        if entry.Copy then entry.Copy:Destroy() end
+        local template=entry.Equip and nativeEquipTemplate
+        local copy=cloneVisual(template or original)
+        if not copy then entry.Rebuilding=false; restoreBinding(original,entry); return end
+        entry.NativeEquip=template~=nil and template~=false; entry.EquipRevision=nativeEquipRevision
+        if entry.NativeEquip then
+            for _,property in ipairs({"Position","Size","AnchorPoint","LayoutOrder","Rotation","ZIndex"}) do copy[property]=original[property] end
+        end
+        copy.Name=original.Name.."_Diplex"
+        copy:SetAttribute("DiplexIntegratedCopy",true)
+        copy:SetAttribute("DiplexBFScannerOwned",true)
+        copy.Visible=false; copy.Active=true; copy.Selectable=entry.WasSelectable
+        pcall(function() copy.Interactable=true end)
+        local function activate()
+            if not alive or (not settings.Integration and not entry.Equip) or entry.Dead or currentModal or pendingPurchase then return end
+            local success,err=pcall(entry.Callback,original)
+            if not success then setStatus("Could not open purchase: "..tostring(err):sub(1,90)) end
+        end
+        bind(copy.Activated,activate,entry.CopyConnections)
+        -- Clone copies pixels/properties, not the game's event connections.
+        -- Descendant buttons are connected to the same local action.
+        for _,v in ipairs(copy:GetDescendants()) do
+            if v:IsA("GuiButton") then bind(v.Activated,activate,entry.CopyConnections) end
+        end
+        local function mirrorTree(source,target)
+            entry.Mirrors[source]=target
+            bind(source.Changed,function(property)
+                if entry.Dead or not target.Parent then return end
+                if source==original and property=="Visible" then
+                    if original.Visible then entry.WasVisible=true; target.Visible=true; original.Visible=false end
+                elseif property=="Visible" and source~=original then
+                    target.Visible=source.Visible
+                elseif entry.NativeEquip then
+                    -- Native Equip descendants retain their own font/stroke/layout.
+                    if property=="Position" or property=="Size" or property=="AnchorPoint" or property=="LayoutOrder" or property=="Rotation" or property=="ZIndex" then
+                        pcall(function() target[property]=source[property] end)
+                    end
+                elseif MIRROR[property] then
+                    pcall(function() target[property]=source[property] end)
+                    if property=="Text" and not entry.Equip then updateCopyPrice(entry) end
+                end
+                if entry.Equip then paintEquip(entry) end
+            end,entry.CopyConnections)
+            if entry.NativeEquip then return end
+            local used={}
+            for _,a in ipairs(source:GetChildren()) do
+                if not a:IsA("LuaSourceContainer") then
+                    for _,b in ipairs(target:GetChildren()) do
+                        if not used[b] and a.Name==b.Name and a.ClassName==b.ClassName then
+                            used[b]=true; mirrorTree(a,b); break
+                        end
+                    end
+                end
+            end
+        end
+        entry.Copy=copy
+        copy.Parent=original.Parent
+        original.Visible=false; original.Active=false; original.Selectable=false
+        mirrorTree(original,copy)
+        updateCopyPrice(entry)
+        copy.Visible=entry.WasVisible
+        entry.Rebuilding=false
+    end
+    entry.Rebuild=rebuild
+    local queued=false
+    local function changedTree()
+        if queued or entry.Dead then return end
+        queued=true
+        task.defer(function() queued=false; if alive and not entry.Dead then rebuild() end end)
+    end
+    bind(original.DescendantAdded,changedTree,entry.Connections)
+    bind(original.DescendantRemoving,changedTree,entry.Connections)
+    bind(original.AncestryChanged,function()
+        if not original:IsDescendantOf(PlayerGui) then restoreBinding(original,entry)
+        elseif entry.Copy and entry.Copy.Parent~=original.Parent then entry.Copy.Parent=original.Parent end
+    end,entry.Connections)
+    rebuild()
+end
+local function observe(button,callback)
+    local entry=observers[button]
+    if entry then entry.Callback=callback; return end
+    entry={Callback=callback}
+    entry.Connection=button.Activated:Connect(function()
+        if alive and settings.Integration then entry.Callback() end
+    end)
+    entry.Cleanup=button.Destroying:Connect(function()
+        entry.Connection:Disconnect(); entry.Cleanup:Disconnect(); observers[button]=nil
+    end)
+    observers[button]=entry
+end
+local function person(name)
+    name=plain(name):gsub("^@","")
+    for _,p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower()==name:lower() then return {Name=p.Name,DisplayName=p.DisplayName,UserId=p.UserId} end
+    end
+    return nil
+end
+local function itemFromText(text)
+    text=plain(text):lower()
+    local best
+    for _,key in ipairs(catalogOrder) do
+        local item=catalog[key]
+        if text:find(item.Name:lower(),1,true) and (not best or #item.Name>#best.Name) then best=item end
+    end
+    return best
+end
+local function selectedUsername(text)
+    text=plain(text)
+    return text:match("[Gg]ifting%s+%[%s*@?([%w_]+)%s*%]")
+        or text:match("[Gg]ifting%s+@?([%w_]+)%s*<")
+        or text:match("[Tt]o%s+@([%w_]+)")
+        or text:match("[Rr]ecipient:%s*@?([%w_]+)")
+end
+local function rowUsername(button)
+    local matches={}
+    for _,v in ipairs(button:GetDescendants()) do
+        if not ours(v) and v:IsA("TextLabel") then
+            local value=plain(v.Text)
+            local target=person(value)
+            if target then matches[target.Name]=target end
+            local at=value:match("^@([%w_]+)$")
+            if at and not target then matches[at]={Name=at} end
+            local name=v.Name:lower()
+            if giftState.Global and not target and not at and (name:find("username",1,true) or name=="playername")
+                and #value>=3 and #value<=20 and value:match("^[%w_]+$") then matches[value]={Name=value} end
+        end
+    end
+    if button:IsA("TextButton") then local p=person(button.Text); if p then matches[p.Name]=p end end
+    local result,count=nil,0
+    for _,v in pairs(matches) do count=count+1; result=v end
+    return count==1 and result or nil
+end
+local function panelFor(header)
+    local ancestor=header.Parent
+    while ancestor and ancestor~=PlayerGui do
+        if ancestor:IsA("GuiObject") or ancestor:IsA("ScreenGui") then
+            local server,global,cancel,cost=false,false,false,false
+            local descendants=ancestor:GetDescendants()
+            if #descendants>6500 then return nil end
+            for _,v in ipairs(descendants) do
+                if not ours(v) and (v:IsA("TextLabel") or v:IsA("TextButton")) then
+                    local text=textOf(v):lower()
+                    if text=="server" then server=true elseif text=="global" then global=true end
+                    if text=="cancel" then cancel=true end
+                    if robuxPrice(v)~=nil then cost=true end
+                end
+            end
+            if (server and global) or (cancel and cost) then return ancestor end
+        end
+        ancestor=ancestor.Parent
+    end
+end
+local function resolveRecipient(target,callback)
+    if target.UserId then callback(target); return end
+    giftState.Ticket=giftState.Ticket+1
+    local ticket=giftState.Ticket
+    setStatus("Loading @"..target.Name.."...")
+    task.spawn(function()
+        local ok,id=pcall(function() return Players:GetUserIdFromNameAsync(target.Name) end)
+        if not alive or not settings.Integration or ticket~=giftState.Ticket then return end
+        if not ok or not id or id<=0 then setStatus("Recipient not found. Select a user again in the gift menu."); return end
+        callback({Name=target.Name,DisplayName=target.Name,UserId=id})
+    end)
+end
+local function nativeShopRecipient()
+    local shop=path(PlayerGui,"ShopMenuRoot","Frame","Shop")
+    if not shop then return nil end
+    for _,v in ipairs(shop:GetDescendants()) do
+        if not ours(v) and v:IsA("TextLabel") and effectiveVisible(v) then
+            local text=textOf(v)
+            if text:lower():find("gifting",1,true) then
+                local username=selectedUsername(text) or text:match("[Gg]ifting%s+@?([%w_]+)%s*$")
+                if username then return person(username) or {Name=username} end
+            end
+        end
+    end
+    return nil
+end
+-- The native status line is authoritative when it changes. Keep a manual row
+-- selection while the game still displays the previous status during its update.
+local function syncGiftContext(panel)
+    if giftState.Panel~=panel or not effectiveVisible(panel) then return end
+    local item,username,inventory,signature
+    for _,v in ipairs(panel:GetDescendants()) do
+        if not ours(v) and v:IsA("TextLabel") and effectiveVisible(v) then
+            local text=textOf(v)
+            local lower=text:lower()
+            if lower:match("^storing%s") then
+                item=itemFromText(text); inventory=true; username=nil; signature=lower
+                break
+            elseif lower:match("^gifting%s") then
+                local selected=selectedUsername(text)
+                if selected then
+                    item=itemFromText(text); username=selected; inventory=false; signature=lower
+                end
+            elseif not signature and lower:find("recipient",1,true) then
+                local selected=selectedUsername(text)
+                if selected then username=selected; inventory=false; signature=lower end
+            end
+        end
+    end
+    if signature==giftState.ContextSignature then return end
+    giftState.ContextSignature=signature
+    giftState.Ticket=giftState.Ticket+1
+    giftState.Inventory=inventory==true
+    giftState.Recipient=inventory and {Name=Player.Name,DisplayName=Player.DisplayName,UserId=Player.UserId}
+        or (username and (person(username) or {Name=username}) or nil)
+    if item then giftState.Item=item end
+end
+local function watchGiftContext(panel)
+    local record=giftContexts[panel]
+    if not record then
+        record={Connections={},Nodes={}}; giftContexts[panel]=record
+        bind(panel.Changed,function(property)
+            if property=="Visible" or property=="Enabled" then
+                if giftState.Panel==panel then
+                    giftState.Ticket=giftState.Ticket+1; giftState.ContextSignature=nil
+                    syncGiftContext(panel)
+                end
+                if effectiveVisible(panel) then task.defer(function() if alive then installIntegration() end end) end
+            end
+        end,record.Connections)
+        bind(panel.Destroying,function()
+            giftContexts[panel]=nil
+            unbind(record.Connections)
+            for _,connections in pairs(record.Nodes) do unbind(connections) end
+        end,record.Connections)
+    end
+    for _,v in ipairs(panel:GetDescendants()) do
+        if v:IsA("TextLabel") and not ours(v) and not record.Nodes[v] then
+            local connections={}; record.Nodes[v]=connections
+            local wasStatus=false
+            local function changed(property)
+                if property~="Text" and property~="Visible" then return end
+                local text=textOf(v):lower()
+                local isStatus=text:match("^gifting%s") or text:match("^storing%s") or text:find("recipient",1,true)
+                if isStatus or wasStatus then syncGiftContext(panel) end
+                wasStatus=isStatus~=nil
+            end
+            changed("Text")
+            bind(v.Changed,changed,connections)
+            bind(v.Destroying,function() unbind(connections); record.Nodes[v]=nil end,connections)
+        end
+    end
+end
+local function bindGiftPanel(panel)
+    if not effectiveVisible(panel) then return end
+    if giftState.Panel~=panel then
+        giftState.Panel=panel; giftState.ContextSignature=nil
+        giftState.Inventory=false; giftState.Recipient=nil
+        giftState.Ticket=giftState.Ticket+1
+        if os.clock()-giftState.OpenedAt>3 then giftState.Item=nil end
+    end
+    syncGiftContext(panel)
+    watchGiftContext(panel)
+    for _,b in ipairs(panel:GetDescendants()) do
+        if b:IsA("GuiButton") and not ours(b) then
+            local r=role(b)
+            local row=rowUsername(b)
+            if r=="Inventory" then
+                local function chooseInventory()
+                    giftState.Inventory=true
+                    giftState.Recipient={Name=Player.Name,DisplayName=Player.DisplayName,UserId=Player.UserId}
+                    giftState.Panel=panel; giftState.Ticket=giftState.Ticket+1
+                end
+                if buttonPrice(b)~=nil then
+                    replaceButton(b,function(original)
+                        bindGiftPanel(panel); chooseInventory()
+                        local item=giftState.Item
+                        if not item then setStatus("Select a fruit before storing it."); return end
+                        local ticket=giftState.Ticket
+                        openPurchase(item,giftState.Recipient,buttonPrice(original),false,function()
+                            syncGiftContext(panel)
+                            return effectiveVisible(panel) and giftState.Ticket==ticket and giftState.Inventory
+                        end,true,panel)
+                    end,function(original) return giftState.Item and priceData(giftState.Item,buttonPrice(original)) end)
+                else observe(b,chooseInventory) end
+            elseif row and buttonPrice(b)==nil and r~="Tab" then
+                observe(b,function() giftState.Inventory=false; giftState.Recipient=row; giftState.Panel=panel; giftState.Ticket=giftState.Ticket+1 end)
+            elseif r=="Tab" then
+                observe(b,function() giftState.Inventory=false; giftState.Recipient=nil; giftState.Global=caption(b):lower():find("global",1,true)~=nil; giftState.Ticket=giftState.Ticket+1 end)
+            elseif (r=="Gift" or r=="Buy") and (not row or buttonPrice(b)~=nil) then
+                local display=buttonBindings[b] and buttonBindings[b].Copy or b
+                if display and effectiveVisible(display) then
+                    replaceButton(b,function(original)
+                        if not effectiveVisible(panel) then return end
+                        bindGiftPanel(panel)
+                        local item=giftState.Item
+                        local target=giftState.Recipient
+                        if not item then setStatus("Select an item in the shop before gifting."); return end
+                        if not target then setStatus("Select a recipient in the game's gift menu first."); return end
+                        local amount=buttonPrice(original)
+                        local inventory=giftState.Inventory
+                        resolveRecipient(target,function(resolved)
+                            if alive and effectiveVisible(panel) then
+                                local contextTicket=giftState.Ticket
+                                openPurchase(item,resolved,amount,not inventory,function()
+                                    syncGiftContext(panel)
+                                    return effectiveVisible(panel) and giftState.Ticket==contextTicket
+                                end,inventory,panel)
+                            end
+                        end)
+                    end,function(original)
+                        return giftState.Item and priceData(giftState.Item,buttonPrice(original))
+                    end)
+                end
+            end
+        end
+    end
+end
+local function findGiftPanels()
+    local panels={}
+    for _,root in ipairs(PlayerGui:GetChildren()) do
+        local name=root.Name:lower()
+        if not ours(root) and effectiveVisible(root) and (name:find("gift",1,true) or name=="main" or name=="fruitshopanddealer" or name=="shopmenuroot") then
+            for _,object in ipairs(root:GetDescendants()) do
+                if object:IsA("TextLabel") and not ours(object) and effectiveVisible(object) then
+                    local title=textOf(object):lower()
+                    if title=="send a gift" or title=="send gift" or title:match("^gifting%s") or title:match("^storing%s") then
+                        local known=false
+                        for panel in pairs(panels) do if object:IsDescendantOf(panel) then known=true; break end end
+                        if not known then
+                            local panel=panelFor(object)
+                            if panel then panels[panel]=true end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return panels
+end
+refreshOwnedControls=function(scope)
+    if not alive then return end
+    local fruits=nativeRoot("Fruits")
+    if not fruits then return end
+    local upgraded=captureNativeEquip(fruits)
+    for _,holder in ipairs((scope and not upgraded) and {scope} or fruits:GetChildren()) do
+        local card=holder.Parent==fruits and holder:FindFirstChild("CardButton")
+        local item=card and upsert(readFruitCard(card))
+        if item then
+            for _,b in ipairs(holder:GetDescendants()) do
+                if b~=card and b:IsA("GuiButton") and not ours(b) then
+                    local r=role(b)
+                    if r=="Gift" and settings.Integration then
+                        observe(b,function()
+                            giftState.Item=upsert(readFruitCard(card)) or item
+                            giftState.Inventory=false; giftState.Recipient=nil; giftState.OpenedAt=os.clock(); giftState.Ticket=giftState.Ticket+1
+                            selectItem(giftState.Item)
+                            task.defer(function() if installIntegration then installIntegration() end end)
+                        end)
+                    elseif r=="Buy" then
+                        local equip=settings.OwnedFruits[item.Key]==true
+                        if settings.Integration or equip then
+                            replaceButton(b,function(original)
+                                local product=upsert(readFruitCard(card)) or item
+                                if settings.OwnedFruits[product.Key] then
+                                    setStatus("Equip requires real ownership; this selection changes the display only.")
+                                    return
+                                end
+                                if settings.Integration then
+                                    openPurchase(product,{Name=Player.Name,UserId=Player.UserId},buttonPrice(original),false,function()
+                                        local now=readFruitCard(card)
+                                        return effectiveVisible(holder) and now and now.Key==product.Key and not settings.OwnedFruits[product.Key]
+                                    end)
+                                end
+                            end,function(original)
+                                local product=upsert(readFruitCard(card)) or item
+                                return priceData(product,buttonPrice(original))
+                            end,equip,holder)
+                        elseif buttonBindings[b] then restoreBinding(b,buttonBindings[b]) end
+                    elseif buttonBindings[b] then
+                        -- The game may turn Buy into a genuine Equip after a refresh.
+                        restoreBinding(b,buttonBindings[b])
+                    end
+                end
+            end
+        end
+    end
+end
+installIntegration=function()
+    if not alive or not settings.Integration or integrating then return end
+    integrating=true
+    local ok,err=pcall(function()
+        refreshNative()
+        local shop=nativeRoot("Shop")
+        if shop then
+            for section,category in pairs(sectionCategories) do
+                local group=shop:FindFirstChild(section)
+                if group then
+                    for _,card in ipairs(group:GetChildren()) do
+                        if card:IsA("GuiButton") and not ours(card) then
+                            replaceButton(card,function(original)
+                                local item=upsert(readShopCard(original,category))
+                                if not item then setStatus("Waiting for item details to load."); return end
+                                selectItem(item)
+                                local target=nativeShopRecipient()
+                                if target then
+                                    resolveRecipient(target,function(resolved) if alive then
+                                        local contextTicket=giftState.Ticket
+                                        openPurchase(item,resolved,buttonPrice(original),true,function()
+                                            local now=nativeShopRecipient()
+                                            return effectiveVisible(original.Parent) and giftState.Ticket==contextTicket
+                                                and now and now.Name==resolved.Name
+                                        end)
+                                    end end)
+                                else openPurchase(item,{Name=Player.Name,UserId=Player.UserId},buttonPrice(original),false,function() return effectiveVisible(original.Parent) end) end
+                            end,function(original)
+                                local item=upsert(readShopCard(original,category))
+                                return item and priceData(item,buttonPrice(original))
+                            end)
+                        end
+                    end
+                end
+            end
+        end
+        if refreshOwnedFruits then refreshOwnedFruits() else refreshOwnedControls() end
+        local found=false
+        for panel in pairs(findGiftPanels()) do found=true; bindGiftPanel(panel) end
+        if not found and giftState.Panel then giftState.ContextSignature=nil; giftState.Inventory=false; giftState.Panel=nil; giftState.Recipient=nil; giftState.Ticket=giftState.Ticket+1 end
+        local count=0
+        for _,entry in pairs(buttonBindings) do if entry.Copy and entry.Copy.Parent then count=count+1 end end
+        if ui.Status and not currentModal and not pendingPurchase and not ui.StatusPinned and os.clock()>(ui.StatusUntil or 0) then
+            setStatus(count>0 and ("Connected • "..count.." shop / gift controls") or "Open the game shop to connect.")
+        end
+    end)
+    integrating=false
+    if not ok then warn("[Diplex] Integration:",err) end
+end
+restoreIntegration=function()
+    closeModal()
+    giftState.Ticket=giftState.Ticket+1
+    local entries={}
+    for original,entry in pairs(buttonBindings) do entries[#entries+1]={original,entry} end
+    for _,pair in ipairs(entries) do restoreBinding(pair[1],pair[2]) end
+    for _,entry in pairs(observers) do entry.Connection:Disconnect(); entry.Cleanup:Disconnect() end
+    table.clear(observers)
+    for _,record in pairs(giftContexts) do
+        unbind(record.Connections)
+        for _,connections in pairs(record.Nodes) do unbind(connections) end
+    end
+    table.clear(giftContexts)
+    giftState.ContextSignature=nil
+    giftState.Inventory=false; giftState.Item=nil; giftState.Recipient=nil; giftState.Panel=nil
+    if alive then
+        refreshOwnedControls()
+        setStatus("Gifting off.")
+    end
+end
+local function queueInstall(object)
+    if not settings.Integration or not alive or ours(object) or installQueued then return end
+    if not (object:IsA("GuiButton") or object:IsA("TextLabel") or object:IsA("ScreenGui")) then return end
+    -- Ignore chat, notifications and other unrelated GUI churn.
+    local root=object
+    while root.Parent and root.Parent~=PlayerGui do root=root.Parent end
+    local name=root.Name:lower()
+    if not (name:find("gift",1,true) or name=="main" or name=="fruitshopanddealer" or name=="shopmenuroot") then return end
+    installQueued=true
+    task.delay(0.05,function()
+        installQueued=false
+        if alive then installIntegration() end
+    end)
+end
+bind(PlayerGui.DescendantAdded,queueInstall)
+
+local refreshElapsed=0
+bind(Run.Heartbeat,function(dt)
+    if not alive then return end
+    refreshElapsed=refreshElapsed+dt
+    -- Native text/tree listeners handle edits immediately; this is recovery only.
+    if refreshElapsed<2 then return end
+    refreshElapsed=0
+    if settings.Integration then installIntegration() else refreshOwnedFruits() end
+end)
+function API.Destroy()
+    if not alive then return end
+    for _,pointer in ipairs(ui.Pointers or {}) do pointer.Destroy() end
+    persistNow(); alive=false; saveTicket=saveTicket+1; cancelPendingPurchase()
+    closeModal()
+    restoreIntegration()
+    if notificationAPI then notificationAPI.Clear() end
+    if clearOwnedFruits then clearOwnedFruits() end
+    unbind(appConnections)
+    for _,entry in pairs(liveConnections) do
+        entry.Connection:Disconnect(); entry.Cleanup:Disconnect()
+    end
+    table.clear(liveConnections)
+    for t in pairs(tweens) do t:Cancel() end
+    table.clear(tweens)
+    for _,object in ipairs(owned) do pcall(function() object:Destroy() end) end
+    if env.DiplexBloxFruitsHub==API then env.DiplexBloxFruitsHub=nil end
+end
+bind(Gui.Destroying,API.Destroy)
+API.Gui=Gui
+API.Refresh=function() if alive then
+    if settings.Integration then installIntegration() else refreshOwnedFruits() end
+end end
+API.GetCatalog=function()
+    local result={}
+    for _,key in ipairs(catalogOrder) do
+        local item=catalog[key]
+        result[#result+1]={Name=item.Name,Category=item.Category,Price=activePrice(item),Source=item.Source}
+    end
+    return result
+end
+if settings.Integration then installIntegration() else refreshOwnedFruits() end
+return API
